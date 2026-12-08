@@ -1,0 +1,80 @@
+# Registro de Decisões Arquiteturais (ADRs)
+
+Este documento registra decisões arquiteturais, desvios justificados da especificação (`docs/SPEC.md`) e controles de segurança adotados ao longo das fases.
+
+---
+
+## ADR-001 — Estratégia de Multi-Tenancy e Papéis de Banco (Fase 1 / Fase 2)
+
+- **Contexto:** O sistema atende múltiplas clínicas isoladas por `clinic_id`.
+- **Decisão:** Schema compartilhado no PostgreSQL 16 com `ENABLE` + `FORCE ROW LEVEL SECURITY` em todas as tabelas de tenant e na tabela `clinics`. Três papéis distintos:
+  1. `POSTGRES_USER` (`clinic_owner`): dono do schema; executa exclusivamente migrations Alembic (`MIGRATION_DATABASE_URL`).
+  2. `app_user`: `NOSUPERUSER NOBYPASSRLS`; usado pela API em toda requisição de tenant após `SELECT set_config('app.clinic_id', :cid, true)`.
+  3. `app_platform`: `NOSUPERUSER BYPASSRLS`; restrito a login/refresh, Super Admin, webhooks e worker ARQ.
+- **Referência:** `docs/SPEC.md` §2.2 e §5.2.
+
+---
+
+## ADR-002 — Endurecimento de Segurança na Fundação (Threat Model — Fase 2)
+
+Aplicando `@threat-modeling-expert` e `@secrets-management` sobre o DDL e infraestrutura iniciais:
+
+1. **Revogação explícita em `refresh_tokens` para `app_user`:**
+   - **Motivo:** `refresh_tokens` armazena hashes de tokens de todos os usuários (inclusive `super_admin`) e não possui `clinic_id` nem RLS. Pelo §8.1, apenas o engine `platform` (`app_platform`) consulta/rotaciona refresh tokens.
+   - **Ação:** Além dos `REVOKE` descritos no §5.2 (`plans`, `audit_logs`, `appointment_status_history`, `payment_webhook_events`), a migration inicial aplica `REVOKE ALL ON refresh_tokens FROM app_user;`.
+2. **Criação segura e idempotente de papéis em `docker/postgres/init/00-roles.sh`:**
+   - **Motivo:** Interpolação direta de `${APP_DB_PASSWORD}` em SQL dentro de heredoc pode quebrar ou abrir brecha caso a senha contenha aspas simples ou caracteres especiais.
+   - **Ação:** Passagem de variáveis via `psql -v` com `format('... %L ...', :'var')` e `\gexec`, garantindo quoting seguro e idempotência (`WHERE NOT EXISTS`).
+3. **Normalização de fim de linha (LF) via `.gitattributes`:**
+   - **Motivo:** Em hosts Windows com `core.autocrlf=true`, scripts `.sh` montados em contêineres Alpine falham com CRLF (`\r`).
+   - **Ação:** `.gitattributes` fixa `eol=lf` para `.sh`, `.py`, `.sql`, `.yml`, `.ts`, `.tsx`, `Dockerfile` e `Caddyfile`.
+4. **Hardening de `resolve_clinic_slug`:**
+   - **Motivo:** Funções `SECURITY DEFINER` devem qualificar tabelas com schema explícito e fixar `search_path`.
+   - **Ação:** `FROM public.clinics c` com `SECURITY DEFINER SET search_path = public`. Nota operacional (§17.5/§17.6): em bancos gerenciados onde o dono da função não for `SUPERUSER` nem tiver `BYPASSRLS`, `FORCE ROW LEVEL SECURITY` em `clinics` exigiria conceder `BYPASSRLS` ao dono ou usar uma role proprietária adequada.
+
+---
+
+## ADR-003 — Topologia de Rede no Docker Compose (Fase 2)
+
+- **Contexto:** O `SPEC.md` §11.4 define a rede `backend` como `internal: true` e observa que `api` e `worker` precisam de egress externo para Asaas, WhatsApp Cloud API e SMTP.
+- **Decisão:**
+  - `db` e `redis` permanecem exclusivamente na rede `backend` (`internal: true`), sem exposição de portas em `docker-compose.yml`.
+  - `migrate` conecta-se à rede `backend`.
+  - `api` e `worker` conectam-se às redes `[backend, web]` para permitir egress seguro às integrações externas.
+  - Em `docker-compose.override.yml` (ambiente de desenvolvimento), todas as portas publicadas vinculam-se estritamente a `127.0.0.1` (`5432`, `6379`, `8000`, `3000`). O serviço `frontend` expõe a porta `3000` sem sobrescrever `/app/node_modules` por volume, preservando o runtime `standalone` na Fase 2 (hot-reload de desenvolvimento será ajustado na Fase 4).
+
+---
+
+## ADR-004 — Endpoints de Saúde em `/` e `/api/v1` (Fase 2)
+
+- **Contexto:** O §9.3 lista `/health/live` e `/health/ready` sob o prefixo `/api/v1`, enquanto o `Dockerfile` (§11.2) e os critérios de aceite da Fase 2 (§14) verificam `http://localhost:8000/health/live` e `http://localhost:8000/health/ready` na raiz.
+- **Decisão:** Expor ambos os caminhos (`/health/live`, `/health/ready` e `/api/v1/health/live`, `/api/v1/health/ready`) apontando para os mesmos handlers de saúde, garantindo compatibilidade tanto com probes de infraestrutura quanto com clientes versionados OpenAPI.
+
+---
+
+## ADR-005 — Criptografia de Campos Sensíveis e Rotação de Chaves (Fase 2)
+
+- **Contexto:** `patients.birth_date_enc` e `patients.notes_enc` são armazenados como `bytea` criptografado com AES-256-GCM (`EncryptedBytes`) e prefixo de versão para rotação (`§5`).
+- **Decisão:**
+  - Envelope binário versionado: `b"<key_id>:" + nonce(12 bytes) + ciphertext + gcm_tag(16 bytes)`, utilizando `key_id.encode("ascii")` como Associated Authenticated Data (AAD) no AES-256-GCM para impedir adulteração/downgrade do identificador de chave.
+  - `DATA_ENCRYPTION_KEY` define a chave primária padrão (`v1`, 32 bytes em base64). Opcionalmente, `DATA_ENCRYPTION_KEYS` (JSON mapeando `key_id -> base64_32_bytes`) e `DATA_ENCRYPTION_ACTIVE_KEY_ID` habilitam múltiplas chaves simultâneas para rotação sem downtime (novas gravações usam a chave ativa; leituras descriptografam pelo prefixo).
+  - Em `ENV=staging|production`, a aplicação falha ao iniciar (`ValidationError`) caso qualquer segredo esteja ausente, contenha placeholders (`change-me*`, `base64-32-bytes`, `Dev@12345`), tenha entropia/tamanho insuficiente (`JWT_SECRET < 64` chars, `DATA_ENCRYPTION_KEY != 32 bytes`) ou reutilize senhas entre papéis do Postgres. Em `ENV=development|test`, placeholders do `.env.example` disparam warning estruturado e usam chave efêmera determinística local apenas para viabilizar o boot via `cp .env.example .env`.
+  - `patients.birth_date_enc` armazena string ISO-8601 (`YYYY-MM-DD`) via `EncryptedBytes(TypeDecorator[str])`.
+
+---
+
+## ADR-006 — Pool de Conexões, Migrations e Índices Complementares (Fase 2)
+
+- **Contexto:** Compatibilidade futura com PgBouncer em modo transaction (§13.1), separação rigorosa de papéis e prevenção de scans em FKs e consultas RLS.
+- **Decisão:**
+  - `backend/alembic/env.py` usa exclusivamente `MIGRATION_DATABASE_URL` (`POSTGRES_USER`), nunca `app_user` ou `app_platform`.
+  - Engines `tenant` e `platform` configurados com `pool_pre_ping=True`, `pool_recycle=1800`, tamanhos configuráveis e `statement_cache_size=0` configurável (`DB_STATEMENT_CACHE_SIZE`, padrão `0`) para compatibilidade imediata com PgBouncer transaction pooling.
+  - A migration `0001_initial_schema` reproduz integralmente todo o §5.2 (`btree_gist`, `citext`, `pgcrypto`, tabelas, constraints `CHECK` e `EXCLUDE USING gist`, triggers `forbid_mutation`, `resolve_clinic_slug`, RLS + `FORCE RLS`, grants) e adiciona índices em chaves estrangeiras e índices compostos iniciando por `clinic_id` (`clinics(plan_id)`, `subscriptions(plan_id)`, `invoices(subscription_id)`, `professional_services(clinic_id, service_id)`, `schedule_blocks(clinic_id, professional_id, starts_at)`, `patient_consents(clinic_id, patient_id, purpose)`, `appointments(clinic_id, service_id)`, `appointments(clinic_id, room_id)`, `notification_outbox(clinic_id, status, next_attempt_at)`, `notification_outbox(appointment_id)`).
+  - Definido tipo customizado `CIText(UserDefinedType[str])` em `app/database/types.py`, evitando dependência externa não mantida.
+
+---
+
+## ADR-007 — Stubs Executáveis de Worker e Frontend na Fase 2
+
+- **Contexto:** Os critérios de aceite da Fase 2 (§14) exigem `docker compose up -d --build` e `docker compose ps` com `db`, `redis`, `api`, `worker` e `frontend` no estado `healthy`.
+- **Decisão:** Entregar entrypoint funcional de worker ARQ (`app/workers/run.py` e `app/workers/healthcheck.py` validando conectividade com Redis/Postgres) e scaffold mínimo de Next.js (`frontend/` com `output: "standalone"` e `/api/health`) na Fase 2. Os jobs de negócio (Fase 3) e as telas completas (Fase 4) expandirão esses módulos sem alterar o contrato de infraestrutura.
