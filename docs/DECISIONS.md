@@ -118,4 +118,25 @@ Aplicando `@threat-modeling-expert` e `@secrets-management` sobre o DDL e infrae
   - Flag `Secure` do cookie `refresh_token` (`HttpOnly; SameSite=Strict; Path=/api/v1/auth`) é controlada por `COOKIE_SECURE` (padrão `true` fora de `ENV=development`).
   - `X-Forwarded-For` no rate limiting só é considerado quando o peer TCP direto pertence a `TRUSTED_PROXIES`.
 
+---
+
+## ADR-012 — Estratégia Única de Confiança no Proxy e Hardening de Autenticação (Bloco 3A.1)
+
+- **Contexto:** A auditoria independente do Bloco 3A apontou: (F-01) `backend/Dockerfile` usava `--proxy-headers --forwarded-allow-ips=*`, permitindo que o Uvicorn sobrescrevesse `scope["client"]` antes de `extract_client_ip()` validar `TRUSTED_PROXIES`; (F-02) `SlidingWindowRateLimiter` não tratava `RedisError`, retornando `500`; (F-03) `AuthService.login` lia `users` sem lock de linha, causando lost updates em `failed_login_count` sob concorrência; (F-04) `users.permissions` usava coerção `bool(v)` (`bool("false") == True`).
+- **Decisão:**
+  - **F-01 (Proxy trust):** Removidas as flags `--proxy-headers` e `--forwarded-allow-ips=*` do `CMD` do Uvicorn em `backend/Dockerfile`. O Uvicorn mantém `request.client` como o IP TCP real do peer, e `extract_client_ip(request, settings.TRUSTED_PROXIES)` passa a ser a única fonte de verdade tanto para o rate limiter quanto para `audit_logs` (validando `peer_ip` contra `TRUSTED_PROXIES` e percorrendo `X-Forwarded-For` da direita para a esquerda).
+  - **F-02 (Redis fail-closed 503):** Adicionada `ServiceUnavailableError` (`503`, `service_unavailable`, `application/problem+json` com `request_id`) em `app/core/errors.py` e captura explícita de `redis.exceptions.RedisError` (`ConnectionError`, `TimeoutError`, etc.) em `SlidingWindowRateLimiter.check()` com log estruturado seguro (sem credenciais/URLs).
+  - **F-03 (Lockout concorrente):** `AuthRepository.get_user_by_email(..., for_update=True)` aplica `SELECT ... FOR UPDATE` em `AuthService.login`, serializando incrementos de `failed_login_count` e aplicação de `locked_until` na mesma transação.
+  - **F-04 (`users.permissions` estrito e contrato de escopo 3B/3C):** Extraído `parse_user_permissions` em `app/api/deps.py` exigindo `isinstance(key, str) and isinstance(value, bool)` (ignorando valores não booleanos com warning estruturado, preservando fallback `False`). Nos blocos 3B/3C, toda ação `*_OWN` sobre recursos de profissional deverá continuar exigindo verificação explícita de posse via `belongs_to_professional(user, resource)` além da checagem de papel/permissão.
+
+---
+
+## ADR-013 — Avaliação de Sessões em `get_current_user` + `get_tenant_session` e Cobertura Async (Bloco 3A.1)
+
+- **Contexto:** (F-06) Endpoints autenticados com `get_current_user` + `get_tenant_session` podem abrir duas sessões de banco quando `get_current_user` cria sua própria sessão em vez de compartilhar uma sessão por request. Adicionalmente, (F-05) a auditoria observou cobertura reportada de ~45% em `app/services/auth.py` sob o tracer padrão do `coverage.py` no Python 3.12.
+- **Decisão:**
+  - **F-06 (Sessão por request):** Mantido o desenho atual no Bloco 3A.1 para preservar compatibilidade total com `dependency_overrides` e isolamento entre `app_platform` (`super_admin`) e `app_user` (`RLS`). Nos blocos 3B+, caso o perfil de latência justifique, a unificação deverá usar cache request-scoped (ex.: `request.state` ou dependência compartilhada de sessão `app_user` já com `SET LOCAL app.current_clinic_id`) sem misturar sessões `app_platform` e `app_user`.
+  - **F-05 (Cobertura Python 3.12):** Investigação confirmou que o valor de ~46% ocorria pelo tracer padrão (`ctrace`) do `coverage.py` em corrotinas `async` no Python 3.12. Executando com `COVERAGE_CORE=sysmon`, `app/services/auth.py` alcançou **97%** de cobertura real (apenas 3 linhas não exercitadas: reset de lockout expirado e ramo de token expirado).
+
+
 

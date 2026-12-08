@@ -24,7 +24,16 @@ Este arquivo registra a execução fase a fase de acordo com `docs/SPEC.md` §14
 ## Fase 3 — Backend: Bloco 3A (Autenticação, Tenancy e RBAC)
 
 - **Status:** Concluído — aguardando autorização para iniciar o Bloco 3B.
-- **Branch:** `phase-3a/auth-tenancy-rbac`
+- **Branch:** `phase-3a/auth-tenancy-rbac` (hardening concluído em `phase-3a/hardening-security`)
+
+### Bloco 3A.1 — Hardening de Segurança
+- **Status:** Concluído em `phase-3a/hardening-security` — aguardando autorização para iniciar o Bloco 3B.
+- **Achados corrigidos:**
+  - **F-01:** Removido `--proxy-headers --forwarded-allow-ips=*` de `backend/Dockerfile`, consolidando `extract_client_ip()` + `TRUSTED_PROXIES` como fonte única de IP para rate limiting e `audit_logs`.
+  - **F-02:** Adicionada `ServiceUnavailableError` (`503 problem+json` com `request_id`) e tratamento explícito de `RedisError` em `SlidingWindowRateLimiter.check()`.
+  - **F-03:** Aplicado `SELECT ... FOR UPDATE` em `AuthRepository.get_user_by_email(..., for_update=True)` para eliminar lost updates no lockout concorrente.
+  - **F-04:** Criado `parse_user_permissions` em `app/api/deps.py` com validação estrita `isinstance(v, bool)` (rejeitando strings/inteiros como `"false"`).
+  - **F-05 / F-06:** Adicionados testes unitários e de integração (`tests/unit/test_hardening_security.py` e `tests/integration/test_auth_integration.py`), validada cobertura real de `app/services/auth.py` (97% com `COVERAGE_CORE=sysmon`) e documentado plano de sessão por request em `docs/DECISIONS.md` (ADR-013).
 - **Skills aplicadas:** `concise-planning`, `test-driven-development`, `auth-implementation-patterns`, `api-security-best-practices`, `backend-security-coder`, `systematic-debugging`, `lint-and-validate`, `cc-skill-security-review`, `git-pushing`.
 
 ### Entregáveis do Bloco 3A
