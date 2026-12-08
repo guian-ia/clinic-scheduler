@@ -74,3 +74,13 @@ Este arquivo registra a execução fase a fase de acordo com `docs/SPEC.md` §14
 - **Cobertura geral:** **86%** (`3140` statements, `454` miss).
 - **Qualidade e Segurança:** `ruff check .` (`All checks passed!`), `mypy --strict app` (`Success: no issues found in 71 source files`), `pip-audit` (`No known vulnerabilities found`).
 - **Pendências técnicas conhecidas:** ramos `PATCH`/`DELETE` de `services/catalog.py` (41%) e `PATCH /users/{id}` de `services/users.py` (63%) ainda possuem cobertura parcial nos testes integrados, sem impacto de segurança identificado.
+
+---
+
+## Fase 3 — Backend: Bloco 3C.1 (Máquina de Estados, Regras de Negócio e Schemas)
+
+- **Status:** Implementação concluída na branch `phase-3c/3c1-state-machine-schemas` (aguardando autorização para commits e início do Bloco 3C.2).
+- **Entregáveis:**
+  - `backend/app/core/appointments.py`: `AppointmentStatus`, `PaymentType`, `AppointmentSource`, `ALLOWED_STATUS_TRANSITIONS` (§4.8), `validate_status_transition`, `authorize_status_transition` (`*_OWN` + `belongs_to_professional`), `should_enqueue_status_change_outbox`, regras temporais com `Clock` injetável (`ensure_not_in_past`, `ensure_min_booking_notice`, `ensure_within_booking_horizon`, `ensure_reschedulable_status`) e helpers de fuso/DST (`zoneinfo`, horários ambíguos e inexistentes).
+  - `backend/app/schemas/appointments.py`: schemas Pydantic v2 para disponibilidade, criação, reagendamento, cancelamento com motivo obrigatório, atualização de status, histórico e resposta detalhada de agendamento.
+  - `backend/tests/unit/test_bloco3c1_state_machine_and_schemas.py`: testes unitários cobrindo transições válidas/inválidas, RBAC/escopo, política Outbox, `Clock`, DST ambíguo/inexistente e schemas.
