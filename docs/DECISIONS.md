@@ -106,3 +106,16 @@ Aplicando `@threat-modeling-expert` e `@secrets-management` sobre o DDL e infrae
 - **Contexto:** O frontend foi inicializado com `next@16.5.1` (para eliminar CVEs de versões anteriores).
 - **Decisão:** Na Fase 4, o arquivo de interceptação de borda para roteamento de subdomínios `{slug}.dominio` (substituto do antigo `middleware.ts`, seguindo a convenção vigente do Next 16) e as APIs assíncronas de request (`cookies()`, `headers()`, `params`, `searchParams`) deverão seguir estritamente a documentação oficial do Next.js 16, que prevalece sobre qualquer skill que assuma versões anteriores.
 
+---
+
+## ADR-011 — Rotação Atômica de Refresh Token, Janela de Concorrência e Cookies (Bloco 3A)
+
+- **Contexto:** Múltiplas abas do navegador podem disparar `POST /auth/refresh` simultaneamente com o mesmo refresh token antes que o novo cookie seja persistido, gerando falso positivo de reuso malicioso.
+- **Decisão:**
+  - `AuthRepository.get_refresh_token_for_update` executa `SELECT ... FOR UPDATE` sobre `refresh_tokens` na transação de rotação, serializando requisições concorrentes para o mesmo `token_hash`.
+  - Se `rotated_at` já estiver preenchido dentro da janela de tolerância (`REFRESH_GRACE_WINDOW_SECONDS = 10` s), o endpoint responde `401 refresh_in_progress` **sem** revogar `family_id`.
+  - Qualquer reapresentação após a janela de 10 s revoga toda a `family_id` e registra `auth.refresh_reuse_detected` em `audit_logs` (sem PII).
+  - Flag `Secure` do cookie `refresh_token` (`HttpOnly; SameSite=Strict; Path=/api/v1/auth`) é controlada por `COOKIE_SECURE` (padrão `true` fora de `ENV=development`).
+  - `X-Forwarded-For` no rate limiting só é considerado quando o peer TCP direto pertence a `TRUSTED_PROXIES`.
+
+
