@@ -1,0 +1,48 @@
+from __future__ import annotations
+
+import time
+
+import structlog
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+logger = structlog.get_logger("app.access")
+
+
+class AccessLogMiddleware:
+    """Structured HTTP access logger that omits query strings and PII."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        start = time.perf_counter()
+        status_code = 500
+
+        async def send_wrapper(message: Message) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = int(message["status"])
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            path = str(scope.get("path", ""))
+            method = str(scope.get("method", ""))
+            client = scope.get("client")
+            client_ip = client[0] if isinstance(client, tuple) and len(client) >= 1 else None
+
+            log_fn = logger.debug if path in ("/health/live", "/api/v1/health/live") else logger.info
+            log_fn(
+                "http_request",
+                method=method,
+                path=path,
+                status_code=status_code,
+                duration_ms=duration_ms,
+                client_ip=client_ip,
+            )
