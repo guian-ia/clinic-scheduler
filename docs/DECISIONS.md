@@ -88,3 +88,21 @@ Aplicando `@threat-modeling-expert` e `@secrets-management` sobre o DDL e infrae
   - Backend: fixado `cryptography>=50.0.0` em `backend/requirements.in` e compilados `backend/requirements.txt` (`cryptography==51.0.1`, `fastapi==0.165.0`, `alembic==1.20.1`, `asyncpg==0.32.0`, etc.) e `backend/requirements-dev.txt` via `pip-compile` em Python 3.12 (`pip-audit`: `No known vulnerabilities found`).
   - Frontend: atualizado para `next@16.5.1` e `eslint-config-next@16.5.1` (com flat config nativa em `frontend/eslint.config.mjs` e `jsx: "react-jsx"` em `frontend/tsconfig.json`), gerado `frontend/package-lock.json` via `npm install --package-lock-only` (`npm audit`: `found 0 vulnerabilities`).
   - Cliente Redis compartilhado centralizado em `app/database/redis.py` (`create_redis_client`) usando `ConnectionPool.from_url` + `Redis(..., auto_close_connection_pool=True)` para eliminar duplicação e atender `mypy --strict`.
+
+---
+
+## ADR-009 — Independência de Superusuário para `resolve_clinic_slug` e Grants `0002` (Fase 2)
+
+- **Contexto:** Na migration `0001`, `resolve_clinic_slug(citext)` (`SECURITY DEFINER`) pertencia ao `POSTGRES_USER`, que no Docker é superusuário e ignora `FORCE ROW LEVEL SECURITY` em `clinics`. Em bancos gerenciados (RDS, Cloud SQL, DigitalOcean), o usuário de migrations não é superusuário e a função retornaria 0 linhas. Além disso, `payment_webhook_events` e `refresh_tokens` devem permanecer inacessíveis ao papel `app_user`.
+- **Decisão:**
+  - Migration `0002_grants_and_slug_resolver` aplica `REVOKE ALL ON refresh_tokens, payment_webhook_events FROM app_user;`.
+  - Criado o papel `clinic_resolver` (`NOLOGIN NOSUPERUSER BYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT`), em `docker/postgres/init/00-roles.sh` e de forma idempotente na migration `0002`, recebendo apenas `USAGE ON SCHEMA public` e `SELECT` estrito nas 11 colunas públicas de `clinics`.
+  - Transferida a propriedade de `resolve_clinic_slug(citext)` para `clinic_resolver`, revogando `EXECUTE FROM PUBLIC` e mantendo `EXECUTE` apenas para `app_user` e `app_platform`.
+
+---
+
+## ADR-010 — Diretrizes de Next.js 16 para a Fase 4
+
+- **Contexto:** O frontend foi inicializado com `next@16.5.1` (para eliminar CVEs de versões anteriores).
+- **Decisão:** Na Fase 4, o arquivo de interceptação de borda para roteamento de subdomínios `{slug}.dominio` (substituto do antigo `middleware.ts`, seguindo a convenção vigente do Next 16) e as APIs assíncronas de request (`cookies()`, `headers()`, `params`, `searchParams`) deverão seguir estritamente a documentação oficial do Next.js 16, que prevalece sobre qualquer skill que assuma versões anteriores.
+
