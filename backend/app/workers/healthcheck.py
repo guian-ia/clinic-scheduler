@@ -3,11 +3,11 @@ from __future__ import annotations
 import asyncio
 import sys
 
-import redis.asyncio as aioredis
 import structlog
 from sqlalchemy import text
 
 from app.config.settings import get_settings
+from app.database.redis import create_redis_client
 from app.database.session import dispose_engines, get_platform_engine
 
 logger = structlog.get_logger(__name__)
@@ -15,11 +15,10 @@ logger = structlog.get_logger(__name__)
 
 async def _verify_worker_dependencies() -> bool:
     settings = get_settings()
-    redis_client = aioredis.from_url(
+    redis_client = create_redis_client(
         settings.redis_url,
         socket_connect_timeout=2.0,
         socket_timeout=2.0,
-        decode_responses=True,
     )
     try:
         async with asyncio.timeout(3.0):

@@ -4,7 +4,6 @@ import hmac
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-import redis.asyncio as aioredis
 import structlog
 from fastapi import FastAPI, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,6 +14,7 @@ from app.api.v1.router import api_v1_router
 from app.config.settings import Settings, get_settings
 from app.core.errors import AuthorizationError, register_exception_handlers
 from app.core.logging import configure_logging
+from app.database.redis import create_redis_client
 from app.database.session import dispose_engines
 from app.middlewares import AccessLogMiddleware, RequestIdMiddleware, SecurityHeadersMiddleware
 
@@ -34,11 +34,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             message="Using development placeholder secrets; never deploy with these values.",
         )
 
-    redis_client = aioredis.from_url(
+    redis_client = create_redis_client(
         settings.redis_url,
         socket_connect_timeout=3.0,
         socket_timeout=3.0,
-        decode_responses=True,
     )
     app.state.redis = redis_client
     logger.info("api_startup_complete", env=settings.ENV)
@@ -68,8 +67,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     register_exception_handlers(app)
 
-    # Middlewares run outermost -> innermost in reverse order of add_middleware calls:
-    # RequestIdMiddleware (outermost) -> SecurityHeadersMiddleware -> AccessLogMiddleware -> CORSMiddleware
+    # Middlewares run outermost -> innermost in reverse order of add_middleware:
+    # RequestId -> SecurityHeaders -> AccessLog -> CORSMiddleware
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.CORS_ORIGINS,

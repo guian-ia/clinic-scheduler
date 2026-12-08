@@ -37,7 +37,8 @@ class AccessLogMiddleware:
             client = scope.get("client")
             client_ip = client[0] if isinstance(client, tuple) and len(client) >= 1 else None
 
-            log_fn = logger.debug if path in ("/health/live", "/api/v1/health/live") else logger.info
+            is_live = path in ("/health/live", "/api/v1/health/live")
+            log_fn = logger.debug if is_live else logger.info
             log_fn(
                 "http_request",
                 method=method,

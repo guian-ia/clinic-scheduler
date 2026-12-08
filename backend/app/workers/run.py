@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any, ClassVar
 
 import structlog
 from arq.connections import RedisSettings
@@ -12,7 +13,7 @@ from app.database.session import dispose_engines
 logger = structlog.get_logger(__name__)
 
 
-async def health_ping(_ctx: dict[Any, Any]) -> str:
+async def health_ping(_ctx: dict[Any, Any], *_args: Any, **_kwargs: Any) -> str:
     """Minimal worker task verifying queue execution."""
     return "ok"
 
@@ -34,16 +35,23 @@ async def shutdown(_ctx: dict[Any, Any]) -> None:
 class WorkerSettings:
     """ARQ worker configuration (jobs expanded in Phase 3)."""
 
-    functions = [health_ping]
-    on_startup = startup
-    on_shutdown = shutdown
+    functions: ClassVar[Sequence[Callable[..., Awaitable[Any]]]] = (health_ping,)
+    on_startup = staticmethod(startup)
+    on_shutdown = staticmethod(shutdown)
     redis_settings = RedisSettings.from_dsn(get_settings().redis_url)
 
 
 def main() -> None:
     from arq import run_worker
 
-    run_worker(WorkerSettings)
+    run_worker(
+        {
+            "functions": WorkerSettings.functions,
+            "on_startup": startup,
+            "on_shutdown": shutdown,
+            "redis_settings": WorkerSettings.redis_settings,
+        }
+    )
 
 
 if __name__ == "__main__":

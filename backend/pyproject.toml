@@ -7,10 +7,13 @@ requires-python = ">=3.12"
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-src = ["app", "tests"]
+src = ["."]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "ASYNC", "S", "SIM", "RUF"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app", "tests"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101", "S105", "S106"]
@@ -28,7 +31,7 @@ check_untyped_defs = true
 no_implicit_reexport = true
 
 [[tool.mypy.overrides]]
-module = ["arq.*", "phonenumbers.*", "freezegun.*"]
+module = ["arq.*"]
 ignore_missing_imports = true
 
 [tool.pydantic-mypy]
@@ -38,6 +41,7 @@ warn_required_dynamic_aliases = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 addopts = "-ra"
 markers = [

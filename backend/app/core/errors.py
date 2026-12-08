@@ -81,31 +81,31 @@ class ConflictError(AppError):
 
 
 class PastDateError(AppError):
-    status_code = status.HTTP_422_UNPROCESSABLE_ENTITY
+    status_code = status.HTTP_422_UNPROCESSABLE_CONTENT
     error_code = "past_date"
     title = "Data no passado"
 
 
 class MinBookingNoticeError(AppError):
-    status_code = status.HTTP_422_UNPROCESSABLE_ENTITY
+    status_code = status.HTTP_422_UNPROCESSABLE_CONTENT
     error_code = "min_booking_notice"
     title = "Antecedência mínima não atendida"
 
 
 class BookingHorizonError(AppError):
-    status_code = status.HTTP_422_UNPROCESSABLE_ENTITY
+    status_code = status.HTTP_422_UNPROCESSABLE_CONTENT
     error_code = "booking_horizon_exceeded"
     title = "Fora do horizonte de agendamento"
 
 
 class CancellationWindowError(AppError):
-    status_code = status.HTTP_422_UNPROCESSABLE_ENTITY
+    status_code = status.HTTP_422_UNPROCESSABLE_CONTENT
     error_code = "cancellation_window_closed"
     title = "Janela de cancelamento encerrada"
 
 
 class InvalidStatusTransitionError(AppError):
-    status_code = status.HTTP_422_UNPROCESSABLE_ENTITY
+    status_code = status.HTTP_422_UNPROCESSABLE_CONTENT
     error_code = "invalid_status_transition"
     title = "Transição de status inválida"
 
@@ -224,7 +224,7 @@ async def _handle_validation_error(request: Request, exc: Exception) -> JSONResp
         )
     return _problem_response(
         request=request,
-        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         code="validation_error",
         title="Dados de entrada inválidos",
         detail="Um ou mais campos da requisição são inválidos.",

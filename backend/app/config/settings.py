@@ -289,7 +289,8 @@ class Settings(BaseSettings):
             if _is_placeholder(primary_raw):
                 if not allow_dev_fallback:
                     raise ValueError(
-                        "DATA_ENCRYPTION_KEY must be a valid base64 32-byte key in staging/production"
+                        "DATA_ENCRYPTION_KEY must be a valid base64 32-byte key "
+                        "in staging/production"
                     )
                 if "v1" not in keyring:
                     keyring["v1"] = hashlib.sha256(
@@ -303,9 +304,8 @@ class Settings(BaseSettings):
             ).digest()
 
         if self.DATA_ENCRYPTION_ACTIVE_KEY_ID not in keyring:
-            raise ValueError(
-                f"Active key id {self.DATA_ENCRYPTION_ACTIVE_KEY_ID!r} not found in encryption keyring"
-            )
+            kid = self.DATA_ENCRYPTION_ACTIVE_KEY_ID
+            raise ValueError(f"Active key id {kid!r} not found in encryption keyring")
         return keyring
 
     @property

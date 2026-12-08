@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from sqlalchemy import text
 
 from app.config.settings import get_settings
+from app.database.redis import create_redis_client
 from app.database.session import get_tenant_engine
 
 logger = structlog.get_logger(__name__)
@@ -52,11 +53,10 @@ async def _check_redis(request: Request) -> bool:
         client: aioredis.Redis | None = getattr(request.app.state, "redis", None)
         if client is None:
             settings = get_settings()
-            ephemeral_client = aioredis.from_url(
+            ephemeral_client = create_redis_client(
                 settings.redis_url,
                 socket_connect_timeout=2.0,
                 socket_timeout=2.0,
-                decode_responses=True,
             )
             client = ephemeral_client
 
