@@ -102,6 +102,19 @@ class Settings(BaseSettings):
     JWT_SECRET: SecretStr = SecretStr("")
     ACCESS_TOKEN_MINUTES: int = Field(default=15, ge=1, le=120)
     REFRESH_TOKEN_DAYS: int = Field(default=14, ge=1, le=90)
+    COOKIE_SECURE: bool | None = None
+    TRUSTED_PROXIES: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["127.0.0.1/32", "::1/128"]
+    )
+    LOGIN_LOCKOUT_THRESHOLD: int = Field(default=5, ge=1, le=20)
+    LOGIN_LOCKOUT_MINUTES: int = Field(default=15, ge=1, le=1440)
+    REFRESH_GRACE_WINDOW_SECONDS: int = Field(default=10, ge=0, le=60)
+    RATE_LIMIT_LOGIN_IP_MAX: int = Field(default=20, ge=1, le=1000)
+    RATE_LIMIT_LOGIN_IP_WINDOW_SECONDS: int = Field(default=60, ge=1, le=3600)
+    RATE_LIMIT_LOGIN_EMAIL_MAX: int = Field(default=10, ge=1, le=1000)
+    RATE_LIMIT_LOGIN_EMAIL_WINDOW_SECONDS: int = Field(default=300, ge=1, le=3600)
+    RATE_LIMIT_REFRESH_IP_MAX: int = Field(default=30, ge=1, le=1000)
+    RATE_LIMIT_REFRESH_WINDOW_SECONDS: int = Field(default=60, ge=1, le=3600)
     DATA_ENCRYPTION_KEY: SecretStr = SecretStr("")
     DATA_ENCRYPTION_ACTIVE_KEY_ID: str = "v1"
     DATA_ENCRYPTION_KEYS: SecretStr = SecretStr("")
@@ -136,7 +149,7 @@ class Settings(BaseSettings):
     # Seed (development only)
     SEED_PASSWORD: SecretStr = SecretStr("")
 
-    @field_validator("CORS_ORIGINS", mode="before")
+    @field_validator("CORS_ORIGINS", "TRUSTED_PROXIES", mode="before")
     @classmethod
     def _parse_cors_origins(cls, value: object) -> list[str]:
         if isinstance(value, str):
@@ -320,6 +333,12 @@ class Settings(BaseSettings):
         return self.DATA_ENCRYPTION_ACTIVE_KEY_ID, self._resolve_keyring(
             allow_dev_fallback=allow_dev_fallback
         )
+
+    @property
+    def cookie_secure(self) -> bool:
+        if self.COOKIE_SECURE is not None:
+            return self.COOKIE_SECURE
+        return self.ENV != "development"
 
     @property
     def database_url(self) -> str:
