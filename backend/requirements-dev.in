@@ -1,0 +1,10 @@
+-r requirements.in
+pytest
+pytest-asyncio
+pytest-cov
+faker
+ruff
+mypy
+pip-audit
+freezegun
+pip-tools
