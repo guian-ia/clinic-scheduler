@@ -31,3 +31,71 @@ services:
   frontend:
     ports:
       - "127.0.0.1:3000:3000"
+
+  db-test:
+    image: postgres:16-alpine
+    profiles: ["dev"]
+    environment:
+      POSTGRES_USER: clinic_test_owner
+      POSTGRES_PASSWORD: test_owner_password_only
+      POSTGRES_DB: clinic_test
+      APP_DB_PASSWORD: test_app_password_only
+      PLATFORM_DB_PASSWORD: test_platform_password_only
+    tmpfs:
+      - /var/lib/postgresql/data
+    volumes:
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    networks: [test_net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U clinic_test_owner -d clinic_test"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  redis-test:
+    image: redis:7-alpine
+    profiles: ["dev"]
+    command: ["redis-server", "--requirepass", "test_redis_password_only"]
+    networks: [test_net]
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=test_redis_password_only redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  api-dev:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.dev
+    profiles: ["dev"]
+    environment:
+      ENV: test
+      POSTGRES_USER: clinic_test_owner
+      POSTGRES_PASSWORD: test_owner_password_only
+      POSTGRES_DB: clinic_test
+      POSTGRES_HOST: db-test
+      POSTGRES_PORT: "5432"
+      APP_DB_PASSWORD: test_app_password_only
+      PLATFORM_DB_PASSWORD: test_platform_password_only
+      DATABASE_URL: postgresql+asyncpg://app_user:test_app_password_only@db-test:5432/clinic_test
+      PLATFORM_DATABASE_URL: postgresql+asyncpg://app_platform:test_platform_password_only@db-test:5432/clinic_test
+      MIGRATION_DATABASE_URL: postgresql+asyncpg://clinic_test_owner:test_owner_password_only@db-test:5432/clinic_test
+      REDIS_HOST: redis-test
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: test_redis_password_only
+      REDIS_URL: redis://:test_redis_password_only@redis-test:6379/0
+      JWT_SECRET: test-only-jwt-secret-key-minimum-64-chars-for-hs256-validation-ok
+      DATA_ENCRYPTION_KEY: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+      DATA_ENCRYPTION_ACTIVE_KEY_ID: v1
+      DATA_ENCRYPTION_KEYS: '{"v1":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}'
+      RUN_INTEGRATION_TESTS: "1"
+      COVERAGE_CORE: sysmon
+    volumes:
+      - ./backend:/srv
+    networks: [test_net]
+    depends_on:
+      db-test: { condition: service_healthy }
+      redis-test: { condition: service_healthy }
+
+networks:
+  test_net: {}
