@@ -69,7 +69,7 @@ Aplicando `@threat-modeling-expert` e `@secrets-management` sobre o DDL e infrae
 - **Decisão:**
   - `backend/alembic/env.py` usa exclusivamente `MIGRATION_DATABASE_URL` (`POSTGRES_USER`), nunca `app_user` ou `app_platform`.
   - Engines `tenant` e `platform` configurados com `pool_pre_ping=True`, `pool_recycle=1800`, tamanhos configuráveis e `statement_cache_size=0` configurável (`DB_STATEMENT_CACHE_SIZE`, padrão `0`) para compatibilidade imediata com PgBouncer transaction pooling.
-  - A migration `0001_initial_schema` reproduz integralmente todo o §5.2 (`btree_gist`, `citext`, `pgcrypto`, tabelas, constraints `CHECK` e `EXCLUDE USING gist`, triggers `forbid_mutation`, `resolve_clinic_slug`, RLS + `FORCE RLS`, grants) e adiciona índices em chaves estrangeiras e índices compostos iniciando por `clinic_id` (`clinics(plan_id)`, `subscriptions(plan_id)`, `invoices(subscription_id)`, `professional_services(clinic_id, service_id)`, `schedule_blocks(clinic_id, professional_id, starts_at)`, `patient_consents(clinic_id, patient_id, purpose)`, `appointments(clinic_id, service_id)`, `appointments(clinic_id, room_id)`, `notification_outbox(clinic_id, status, next_attempt_at)`, `notification_outbox(appointment_id)`).
+  - A migration `0001_initial_schema` reproduz integralmente todo o §5.2 (`btree_gist`, `citext`, `pgcrypto`, tabelas, constraints `CHECK` e `EXCLUDE USING gist`, triggers `forbid_mutation`, `resolve_clinic_slug`, RLS + `FORCE RLS`, grants) com uma instrução SQL por `op.execute(...)` (exigência do protocolo de prepared statements do `asyncpg`), e adiciona índices em chaves estrangeiras e índices compostos iniciando por `clinic_id` (`clinics(plan_id)`, `subscriptions(plan_id)`, `invoices(subscription_id)`, `professional_services(clinic_id, service_id)`, `schedule_blocks(clinic_id, professional_id, starts_at)`, `patient_consents(clinic_id, patient_id, purpose)`, `appointments(clinic_id, service_id)`, `appointments(clinic_id, room_id)`, `notification_outbox(clinic_id, status, next_attempt_at)`, `notification_outbox(appointment_id)`).
   - Definido tipo customizado `CIText(UserDefinedType[str])` em `app/database/types.py`, evitando dependência externa não mantida.
 
 ---
@@ -77,4 +77,14 @@ Aplicando `@threat-modeling-expert` e `@secrets-management` sobre o DDL e infrae
 ## ADR-007 — Stubs Executáveis de Worker e Frontend na Fase 2
 
 - **Contexto:** Os critérios de aceite da Fase 2 (§14) exigem `docker compose up -d --build` e `docker compose ps` com `db`, `redis`, `api`, `worker` e `frontend` no estado `healthy`.
-- **Decisão:** Entregar entrypoint funcional de worker ARQ (`app/workers/run.py` e `app/workers/healthcheck.py` validando conectividade com Redis/Postgres) e scaffold mínimo de Next.js (`frontend/` com `output: "standalone"` e `/api/health`) na Fase 2. Os jobs de negócio (Fase 3) e as telas completas (Fase 4) expandirão esses módulos sem alterar o contrato de infraestrutura.
+- **Decisão:** Entregar entrypoint funcional de worker ARQ (`app/workers/run.py` e `app/workers/healthcheck.py` validando conectividade com Redis/Postgres) e scaffold mínimo de Next.js (`frontend/` com `output: "standalone"` e `/api/health`) na Fase 2. O `HEALTHCHECK` do frontend usa `http://127.0.0.1:3000/api/health` porque o servidor standalone Next.js escuta em IPv4 (`0.0.0.0:3000`) enquanto o `wget` do BusyBox no Alpine resolve `localhost` para `::1` primeiro.
+
+---
+
+## ADR-008 — Remediação de CVEs e Lockfiles Exatos (Fase 2)
+
+- **Contexto:** A execução de `pip-audit` e `npm audit` durante a verificação da Fase 2 identificou vulnerabilidades conhecidas em `cryptography 46.0.7` e em `next@15.5.7` / `postcss` transitivo.
+- **Decisão:**
+  - Backend: fixado `cryptography>=50.0.0` em `backend/requirements.in` e compilados `backend/requirements.txt` (`cryptography==51.0.1`, `fastapi==0.165.0`, `alembic==1.20.1`, `asyncpg==0.32.0`, etc.) e `backend/requirements-dev.txt` via `pip-compile` em Python 3.12 (`pip-audit`: `No known vulnerabilities found`).
+  - Frontend: atualizado para `next@16.5.1` e `eslint-config-next@16.5.1` (com flat config nativa em `frontend/eslint.config.mjs` e `jsx: "react-jsx"` em `frontend/tsconfig.json`), gerado `frontend/package-lock.json` via `npm install --package-lock-only` (`npm audit`: `found 0 vulnerabilities`).
+  - Cliente Redis compartilhado centralizado em `app/database/redis.py` (`create_redis_client`) usando `ConnectionPool.from_url` + `Redis(..., auto_close_connection_pool=True)` para eliminar duplicação e atender `mypy --strict`.
