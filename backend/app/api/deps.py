@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import uuid
 from collections.abc import AsyncIterator, Callable
 from typing import Annotated
 
 import redis.asyncio as aioredis
+import structlog
 from fastapi import Depends, Request
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +18,30 @@ from app.core.tenancy import AuthenticatedUser, TenantContext, get_tenant_contex
 from app.database.redis import create_redis_client
 from app.database.session import platform_sessionmaker, tenant_sessionmaker
 from app.models import Clinic, Professional, User
+
+logger = structlog.get_logger(__name__)
+
+
+def parse_user_permissions(
+    raw_permissions: object,
+    *,
+    user_id: uuid.UUID | None = None,
+) -> dict[str, bool]:
+    """Strictly extract boolean user permissions from JSONB, rejecting non-bool values."""
+    if not isinstance(raw_permissions, dict):
+        return {}
+    validated: dict[str, bool] = {}
+    for key, value in raw_permissions.items():
+        if isinstance(key, str) and isinstance(value, bool):
+            validated[key] = value
+        else:
+            logger.warning(
+                "invalid_permission_value_ignored",
+                user_id=str(user_id) if user_id is not None else None,
+                permission_key=str(key),
+                value_type=type(value).__name__,
+            )
+    return validated
 
 
 async def get_platform_session() -> AsyncIterator[AsyncSession]:
@@ -80,7 +106,7 @@ async def _load_user_in_session(
                 )
             ).scalar_one_or_none()
 
-    perms = {str(k): bool(v) for k, v in (user_row.permissions or {}).items()}
+    perms = parse_user_permissions(user_row.permissions, user_id=user_row.id)
     bind_request_context(
         clinic_id=str(ctx.clinic_id) if ctx.clinic_id is not None else None,
         user_id=str(user_row.id),
