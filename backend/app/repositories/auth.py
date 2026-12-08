@@ -15,8 +15,10 @@ class AuthRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def get_user_by_email(self, email: str) -> User | None:
+    async def get_user_by_email(self, email: str, *, for_update: bool = False) -> User | None:
         stmt = select(User).where(User.email == email.strip().lower())
+        if for_update:
+            stmt = stmt.with_for_update()
         return (await self._session.execute(stmt)).scalar_one_or_none()
 
     async def get_user_by_id(self, user_id: uuid.UUID) -> User | None:

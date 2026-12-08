@@ -58,7 +58,7 @@ class AuthService:
         request_id: str | None,
     ) -> AuthTokens:
         now = self._clock.now()
-        user = await self._repo.get_user_by_email(email)
+        user = await self._repo.get_user_by_email(email, for_update=True)
 
         if user is None:
             verify_dummy_password(password)
