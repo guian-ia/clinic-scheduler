@@ -30,8 +30,8 @@ async def test_pg_roles_and_exclusion_constraints_exist() -> None:
         async with platform_sessionmaker() as session:
             roles_res = await session.execute(
                 text(
-                    "SELECT rolname, rolsuper, rolbypassrls "
-                    "FROM pg_roles WHERE rolname IN ('app_user', 'app_platform', 'clinic_resolver') "
+                    "SELECT rolname, rolsuper, rolbypassrls FROM pg_roles "
+                    "WHERE rolname IN ('app_user', 'app_platform', 'clinic_resolver') "
                     "ORDER BY rolname"
                 )
             )
