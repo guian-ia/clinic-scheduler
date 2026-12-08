@@ -50,4 +50,27 @@ Este arquivo registra a execução fase a fase de acordo com `docs/SPEC.md` §14
 - **Bootstrap (`scripts/create_super_admin.py`):** criação segura de `super_admin` via env/prompt sem senha padrão e bloqueio de duplicidade.
 
 ### Pendências (próximos blocos da Fase 3)
-- Blocos 3B a 3F (CRUDs, disponibilidade/agendamento com `409`, portal público com OTP, outbox/worker, Asaas/webhooks e Super Admin) — **não iniciados**, aguardando autorização.
+- **Bloco 3B** concluído em `phase-3b/crud-clinic-catalog-patients`.
+- Blocos 3C a 3F (disponibilidade/agendamento com `409`, portal público com OTP, fila de espera, outbox/worker, Asaas/webhooks e Super Admin) — **não iniciados**, aguardando autorização.
+
+---
+
+## Fase 3 — Backend: Bloco 3B (CRUDs de Clínica, Equipe, Catálogo, Profissionais e Pacientes)
+
+- **Status:** Concluído — aguardando autorização para iniciar o Bloco 3C.
+- **Branch:** `phase-3b/crud-clinic-catalog-patients` (originada de `phase-3a/hardening-security`).
+- **Skills aplicadas:** `concise-planning`, `api-security-best-practices`, `backend-security-coder`, `postgres-best-practices`, `systematic-debugging`, `lint-and-validate`, `cc-skill-security-review`, `git-pushing`.
+
+### Entregáveis do Bloco 3B
+- **Clínica e Auditoria (`api/v1/clinic.py`, `api/v1/audit.py`):** `GET/PATCH /api/v1/clinic`, `POST /api/v1/clinic/logo` (validação de magic bytes PNG/JPEG/WebP, limite 2 MB) e `GET /api/v1/audit-logs` paginado com filtros (`entity`, `action`, `from`, `to`).
+- **Equipe (`api/v1/users.py`):** `GET/POST /api/v1/users`, `PATCH/DELETE /api/v1/users/{id}` com validação estrita das chaves de `users.permissions`, bloqueio de auto-desativação (`409`) e bloqueio de criação de `super_admin`.
+- **Catálogo (`api/v1/catalog.py`):** CRUD completo paginado (com soft-deactivate) para `/specialties`, `/services`, `/rooms` e `/insurance-plans`, restrito a `clinic_admin` para escrita e leitura para `professional`/`receptionist`.
+- **Profissionais (`api/v1/professionals.py`):** CRUD `/professionals` com verificação de limite do plano (`402 plan_limit_reached`), `PUT /professionals/{id}/services`, `GET/PUT /professionals/{id}/working-hours` (sem sobreposição de horários) e `GET/POST/DELETE /professionals/{id}/blocks` com contrato `belongs_to_professional` para `professional`.
+- **Pacientes e LGPD (`api/v1/patients.py`):** `GET/POST /patients`, `GET/PATCH /patients/{id}`, `GET /patients/{id}/appointments`, `GET /patients/{id}/export` (`allow_suspended=True`) e `POST /patients/{id}/anonymize`, com telefone E.164 (`phonenumbers`), criptografia transparente AES-256-GCM (`birth_date_enc`, `notes_enc`), mascaramento de contato para recepção sem `can_view_patient_contact` e escopo por profissional (`PATIENTS_READ_OWN`).
+- **Ambiente de validação isolado (`backend/Dockerfile.dev`, `docker-compose.override.yml`):** serviço `api-dev` (Python 3.12 Linux) conectado exclusivamente a `db-test` (`tmpfs`) e `redis-test` na rede isolada `test_net`.
+
+### Resultados de Verificação (Bloco 3B)
+- **Testes:** `130 passed, 0 failed, 0 skipped` (`RUN_INTEGRATION_TESTS=1 COVERAGE_CORE=sysmon pytest -v --cov=app --cov-report=term-missing` em `api-dev`).
+- **Cobertura geral:** **86%** (`3140` statements, `454` miss).
+- **Qualidade e Segurança:** `ruff check .` (`All checks passed!`), `mypy --strict app` (`Success: no issues found in 71 source files`), `pip-audit` (`No known vulnerabilities found`).
+- **Pendências técnicas conhecidas:** ramos `PATCH`/`DELETE` de `services/catalog.py` (41%) e `PATCH /users/{id}` de `services/users.py` (63%) ainda possuem cobertura parcial nos testes integrados, sem impacto de segurança identificado.
