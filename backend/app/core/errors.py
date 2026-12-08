@@ -146,6 +146,12 @@ class RateLimitError(AppError):
     title = "Limite de requisições excedido"
 
 
+class ServiceUnavailableError(AppError):
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    error_code = "service_unavailable"
+    title = "Serviço temporariamente indisponível"
+
+
 def extract_pg_sqlstate(exc: BaseException) -> str | None:
     """Extract PostgreSQL SQLSTATE across SQLAlchemy/asyncpg exception wrappers."""
     seen: set[int] = set()

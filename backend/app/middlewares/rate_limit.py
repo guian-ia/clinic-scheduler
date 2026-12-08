@@ -6,9 +6,13 @@ import uuid
 from collections.abc import Sequence
 
 import redis.asyncio as aioredis
+import structlog
 from fastapi import Request
+from redis.exceptions import RedisError
 
-from app.core.errors import RateLimitError
+from app.core.errors import RateLimitError, ServiceUnavailableError
+
+logger = structlog.get_logger(__name__)
 
 # Atomic Redis sliding-window rate limit script:
 # KEYS[1] = sorted set key
@@ -94,16 +98,26 @@ class SlidingWindowRateLimiter:
         window_start_ms = current_ms - window_ms
         member = f"{current_ms}:{uuid.uuid4().hex}"
 
-        result = await self._redis.eval(  # type: ignore[misc]
-            _SLIDING_WINDOW_LUA,
-            1,
-            key,
-            str(current_ms),
-            str(window_start_ms),
-            str(max_requests),
-            str(window_ms),
-            member,
-        )
+        try:
+            result = await self._redis.eval(  # type: ignore[misc]
+                _SLIDING_WINDOW_LUA,
+                1,
+                key,
+                str(current_ms),
+                str(window_start_ms),
+                str(max_requests),
+                str(window_ms),
+                member,
+            )
+        except RedisError as exc:
+            logger.error(
+                "rate_limiter_redis_unavailable",
+                error_class=type(exc).__name__,
+                key_prefix=key.rsplit(":", 1)[0],
+            )
+            raise ServiceUnavailableError(
+                "Serviço temporariamente indisponível. Tente novamente em instantes."
+            ) from exc
         allowed = int(result[0]) == 1
         retry_after = int(result[1])
         return allowed, retry_after
