@@ -15,6 +15,7 @@ from sqlalchemy import text
 from app.config.settings import clear_settings_cache, get_settings
 from app.core.clock import FixedClock
 from app.core.security import hash_password
+from app.database.redis import create_redis_client
 from app.database.session import dispose_engines, platform_sessionmaker
 from app.main import create_app
 from app.models import Clinic, Plan, Professional, User
@@ -26,6 +27,20 @@ pytestmark = [
         reason="Set RUN_INTEGRATION_TESTS=1 with Docker Postgres/Redis running.",
     ),
 ]
+
+
+@pytest.fixture(autouse=True)
+async def _clear_auth_rate_limits() -> None:
+    redis_url = get_settings().REDIS_URL
+    if redis_url is None:
+        return
+    redis = create_redis_client(redis_url.get_secret_value())
+    try:
+        keys = [key async for key in redis.scan_iter(match="rl:auth:*")]
+        if keys:
+            await redis.delete(*keys)
+    finally:
+        await redis.aclose()
 
 
 async def _seed_clinic_and_user(
@@ -460,3 +475,189 @@ async def test_create_super_admin_script() -> None:
         assert row.role == "super_admin"
         assert row.clinic_id is None
     await dispose_engines()
+
+
+async def test_concurrent_failed_logins_lockout_without_lost_updates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("RATE_LIMIT_LOGIN_IP_MAX", "200")
+    clear_settings_cache()
+    seeded = await _seed_clinic_and_user()
+    app = create_app()
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            async def _attempt_bad_login() -> int:
+                resp = await ac.post(
+                    "/api/v1/auth/login",
+                    json={"email": seeded["email"], "password": "WrongPassword#1"},
+                )
+                return resp.status_code
+
+            statuses = await asyncio.gather(*[_attempt_bad_login() for _ in range(5)])
+            assert statuses == [401, 401, 401, 401, 401]
+
+            # Even with the right password, account must now be locked
+            locked_resp = await ac.post(
+                "/api/v1/auth/login",
+                json={"email": seeded["email"], "password": seeded["password"]},
+            )
+            assert locked_resp.status_code == 401
+
+        async with platform_sessionmaker() as session:
+            row = (
+                await session.execute(
+                    text("SELECT failed_login_count, locked_until FROM users WHERE id = :uid"),
+                    {"uid": uuid.UUID(seeded["user_id"])},
+                )
+            ).one()
+            assert row.failed_login_count == 5
+            assert row.locked_until is not None
+    finally:
+        await dispose_engines()
+
+
+async def test_login_rate_limit_normalizes_email_and_handles_redis_outage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seeded = await _seed_clinic_and_user()
+    monkeypatch.setenv("RATE_LIMIT_LOGIN_EMAIL_MAX", "2")
+    monkeypatch.setenv("RATE_LIMIT_LOGIN_IP_MAX", "50")
+    clear_settings_cache()
+    app = create_app()
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            r1 = await ac.post(
+                "/api/v1/auth/login",
+                json={"email": f"  {seeded['email'].upper()} ", "password": "WrongPassword#1"},
+            )
+            r2 = await ac.post(
+                "/api/v1/auth/login",
+                json={"email": seeded["email"].lower(), "password": "WrongPassword#2"},
+            )
+            r3 = await ac.post(
+                "/api/v1/auth/login",
+                json={"email": seeded["email"].capitalize(), "password": "WrongPassword#3"},
+            )
+            assert r1.status_code == 401
+            assert r2.status_code == 401
+            assert r3.status_code == 429
+
+            # Simulate Redis outage on rate limiter -> 503 problem+json with request_id
+            from redis.exceptions import ConnectionError as RedisConnectionError
+
+            original_redis = app.state.redis
+
+            class _BrokenRedis:
+                async def eval(self, *args: object, **kwargs: object) -> object:
+                    raise RedisConnectionError("redis connection refused")
+
+            app.state.redis = _BrokenRedis()
+            down_resp = await ac.post(
+                "/api/v1/auth/login",
+                headers={"X-Request-ID": "req-redis-outage-1"},
+                json={"email": seeded["email"], "password": seeded["password"]},
+            )
+            assert down_resp.status_code == 503
+            assert down_resp.headers["content-type"].startswith("application/problem+json")
+            assert down_resp.json()["code"] == "service_unavailable"
+            assert down_resp.json()["request_id"] == "req-redis-outage-1"
+
+            # Recovery after Redis comes back
+            app.state.redis = original_redis
+            ok_resp = await ac.post(
+                "/api/v1/auth/login",
+                json={"email": f"other-{uuid.uuid4().hex[:6]}@clinica.dev", "password": "Wrong"},
+            )
+            assert ok_resp.status_code == 401
+    finally:
+        clear_settings_cache()
+        await dispose_engines()
+
+
+async def test_me_super_admin_and_professional_and_refresh_logout_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("RATE_LIMIT_LOGIN_IP_MAX", "200")
+    clear_settings_cache()
+    prof = await _seed_clinic_and_user(role="professional")
+    super_email = f"super-{uuid.uuid4().hex[:8]}@plataforma.dev"
+    super_pw = "SuperAdminForte#2026"
+    super_id = uuid.uuid4()
+    async with platform_sessionmaker() as session, session.begin():
+        session.add(
+            User(
+                id=super_id,
+                clinic_id=None,
+                email=super_email,
+                password_hash=hash_password(super_pw),
+                full_name="Super Admin",
+                role="super_admin",
+                active=True,
+            )
+        )
+
+    app = create_app()
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            # super_admin /me
+            super_login = await ac.post(
+                "/api/v1/auth/login",
+                json={"email": super_email, "password": super_pw},
+            )
+            assert super_login.status_code == 200
+            super_me = await ac.get(
+                "/api/v1/auth/me",
+                headers={"Authorization": f"Bearer {super_login.json()['access_token']}"},
+            )
+            assert super_me.status_code == 200
+            assert super_me.json()["role"] == "super_admin"
+            assert super_me.json()["clinic_id"] is None
+            assert super_me.json()["clinic_status"] is None
+            assert super_me.json()["professional_id"] is None
+
+            # professional /me must resolve professional_id
+            prof_login = await ac.post(
+                "/api/v1/auth/login",
+                json={"email": prof["email"], "password": prof["password"]},
+            )
+            assert prof_login.status_code == 200
+            prof_me = await ac.get(
+                "/api/v1/auth/me",
+                headers={"Authorization": f"Bearer {prof_login.json()['access_token']}"},
+            )
+            assert prof_me.status_code == 200
+            assert prof_me.json()["role"] == "professional"
+            assert prof_me.json()["professional_id"] is not None
+
+            # refresh with missing cookie -> 401
+            ac.cookies.clear()
+            no_cookie_refresh = await ac.post(
+                "/api/v1/auth/refresh",
+                headers={"X-Requested-With": "XMLHttpRequest"},
+            )
+            assert no_cookie_refresh.status_code == 401
+
+            # refresh with invalid token -> 401
+            ac.cookies.set("refresh_token", "invalid-token-value")
+            bad_refresh = await ac.post(
+                "/api/v1/auth/refresh",
+                headers={"X-Requested-With": "XMLHttpRequest"},
+            )
+            assert bad_refresh.status_code == 401
+
+            # logout with invalid token -> 204
+            bad_logout = await ac.post(
+                "/api/v1/auth/logout",
+                headers={"X-Requested-With": "XMLHttpRequest"},
+            )
+            assert bad_logout.status_code == 204
+
+            # logout with missing cookie -> 204
+            ac.cookies.clear()
+            no_cookie_logout = await ac.post(
+                "/api/v1/auth/logout",
+                headers={"X-Requested-With": "XMLHttpRequest"},
+            )
+            assert no_cookie_logout.status_code == 204
+    finally:
+        await dispose_engines()
