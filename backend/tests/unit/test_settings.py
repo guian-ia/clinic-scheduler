@@ -1,0 +1,102 @@
+from __future__ import annotations
+
+import base64
+import json
+import os
+
+import pytest
+from pydantic import ValidationError
+
+from app.config.settings import Settings
+
+
+def _valid_prod_env() -> dict[str, str]:
+    key_v1 = base64.b64encode(b"A" * 32).decode("ascii")
+    return {
+        "ENV": "production",
+        "POSTGRES_USER": "clinic_owner",
+        "POSTGRES_PASSWORD": "ProdOwnerPassword#2026!",
+        "POSTGRES_DB": "clinic",
+        "APP_DB_PASSWORD": "ProdAppUserPassword#2026!",
+        "PLATFORM_DB_PASSWORD": "ProdPlatformPassword#2026!",
+        "REDIS_PASSWORD": "ProdRedisPassword#2026!",
+        "JWT_SECRET": "x" * 64,
+        "DATA_ENCRYPTION_KEY": key_v1,
+        "DATA_ENCRYPTION_ACTIVE_KEY_ID": "v1",
+        "CORS_ORIGINS": "https://app.clinicaexemplo.com.br",
+        "METRICS_TOKEN": "metrics-prod-token-strong-value-1234",
+    }
+
+
+def test_development_defaults_allow_example_env() -> None:
+    settings = Settings(ENV="development")
+    assert settings.using_dev_placeholder_secrets is True
+    active_kid, keyring = settings.get_encryption_keyring()
+    assert active_kid == "v1"
+    assert len(keyring["v1"]) == 32
+
+
+def test_production_accepts_strong_secrets() -> None:
+    settings = Settings(**_valid_prod_env())  # type: ignore[arg-type]
+    assert settings.ENV == "production"
+    assert settings.using_dev_placeholder_secrets is False
+    assert settings.CORS_ORIGINS == ["https://app.clinicaexemplo.com.br"]
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [
+        ("JWT_SECRET", "change-me-min-64-chars"),
+        ("JWT_SECRET", "too-short"),
+        ("DATA_ENCRYPTION_KEY", "base64-32-bytes"),
+        ("DATA_ENCRYPTION_KEY", base64.b64encode(b"short").decode("ascii")),
+        ("POSTGRES_PASSWORD", "change-me"),
+        ("APP_DB_PASSWORD", "change-me-app"),
+        ("PLATFORM_DB_PASSWORD", "change-me-platform"),
+        ("REDIS_PASSWORD", "change-me-redis"),
+        ("CORS_ORIGINS", "*"),
+        ("CORS_ORIGINS", ""),
+        ("METRICS_TOKEN", ""),
+    ],
+)
+def test_production_fails_closed_on_weak_or_missing_secrets(
+    field: str,
+    bad_value: str,
+) -> None:
+    env = _valid_prod_env()
+    env[field] = bad_value
+    with pytest.raises(ValidationError):
+        Settings(**env)  # type: ignore[arg-type]
+
+
+def test_production_rejects_reused_db_role_passwords() -> None:
+    env = _valid_prod_env()
+    env["APP_DB_PASSWORD"] = env["POSTGRES_PASSWORD"]
+    with pytest.raises(ValidationError):
+        Settings(**env)  # type: ignore[arg-type]
+
+
+def test_encryption_keyring_rotation_parses_multiple_keys() -> None:
+    env = _valid_prod_env()
+    key_v1 = env["DATA_ENCRYPTION_KEY"]
+    key_v2 = base64.b64encode(b"B" * 32).decode("ascii")
+    env["DATA_ENCRYPTION_ACTIVE_KEY_ID"] = "v2"
+    env["DATA_ENCRYPTION_KEYS"] = json.dumps({"v1": key_v1, "v2": key_v2})
+
+    settings = Settings(**env)  # type: ignore[arg-type]
+    active_kid, keyring = settings.get_encryption_keyring()
+    assert active_kid == "v2"
+    assert set(keyring.keys()) == {"v1", "v2"}
+    assert len(keyring["v2"]) == 32
+
+
+def test_cors_origins_parses_comma_and_json_formats() -> None:
+    env = _valid_prod_env()
+    env["CORS_ORIGINS"] = "https://a.example.com, https://b.example.com"
+    assert Settings(**env).CORS_ORIGINS == [  # type: ignore[arg-type]
+        "https://a.example.com",
+        "https://b.example.com",
+    ]
+    env["CORS_ORIGINS"] = '["https://c.example.com"]'
+    assert Settings(**env).CORS_ORIGINS == ["https://c.example.com"]  # type: ignore[arg-type]
+    assert os.environ["ENV"] == "test"
