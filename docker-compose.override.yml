@@ -55,7 +55,14 @@ services:
   redis-test:
     image: redis:7-alpine
     profiles: ["dev"]
-    command: ["redis-server", "--requirepass", "test_redis_password_only"]
+    command:
+      [
+        "redis-server",
+        "--requirepass",
+        "test_redis_password_only",
+        "--maxmemory-policy",
+        "volatile-lru",
+      ]
     networks: [test_net]
     healthcheck:
       test: ["CMD-SHELL", "REDISCLI_AUTH=test_redis_password_only redis-cli ping | grep -q PONG"]

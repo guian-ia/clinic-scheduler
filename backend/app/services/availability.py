@@ -114,7 +114,7 @@ class AvailabilityCache:
             return None
         p_key = build_professional_version_key(clinic_id, professional_id)
         c_key = build_clinic_version_key(clinic_id)
-        seed_val = int(pytime.time() * 1000)
+        seed_val = pytime.time_ns()
         try:
             await asyncio.wait_for(
                 asyncio.gather(

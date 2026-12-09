@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import uuid
 from collections.abc import AsyncGenerator
@@ -8,15 +9,14 @@ from datetime import UTC, datetime, time, timedelta
 import pytest
 from httpx import ASGITransport, AsyncClient
 from redis.exceptions import ConnectionError as RedisConnectionError
-
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.config.settings import get_settings
 from app.core.clock import FixedClock
 from app.core.security import hash_password
 from app.database.redis import create_redis_client
-from app.database.session import dispose_engines, platform_sessionmaker
+from app.database.session import dispose_engines, get_tenant_engine, platform_sessionmaker
 from app.main import create_app
 from app.models import (
     Appointment,
@@ -30,7 +30,7 @@ from app.models import (
     User,
     WorkingHour,
 )
-from app.schemas.appointments import AvailabilityQueryParams
+from app.schemas.appointments import AvailabilityQueryParams, AvailabilitySlotResponse
 from app.services.availability import (
     AvailabilityCache,
     AvailabilityService,
@@ -980,3 +980,157 @@ async def test_availability_appointments_query_uses_index_plan() -> None:
             await conn.rollback()
     finally:
         await engine.dispose()
+
+
+async def test_availability_redis_version_init_flush_eviction_and_concurrency() -> None:
+    """Verify safe SET NX + time_ns version init, FLUSHALL recovery, eviction safety & race."""
+    target_day = (datetime.now(UTC) + timedelta(days=2)).date()
+    day_str = target_day.isoformat()
+    seeded = await _seed_clinic_setup(timezone_name="America/Manaus", min_notice_minutes=0)
+    cid = uuid.UUID(seeded["clinic_id"])
+    pid = uuid.UUID(seeded["professional_id"])
+    sid = uuid.UUID(seeded["service_id"])
+
+    async with platform_sessionmaker() as session, session.begin():
+        session.add(
+            WorkingHour(
+                clinic_id=cid,
+                professional_id=pid,
+                weekday=target_day.weekday(),
+                start_time=time(8, 0),
+                end_time=time(9, 0),
+            )
+        )
+
+    app = create_app()
+    queries: list[str] = []
+    tenant_engine = get_tenant_engine()
+
+    @event.listens_for(tenant_engine.sync_engine, "before_cursor_execute")
+    def _count_sql(
+        conn: object,
+        cursor: object,
+        statement: str,
+        parameters: object,
+        context: object,
+        executemany: bool,
+    ) -> None:
+        if any(
+            tbl in statement.lower()
+            for tbl in ("working_hours", "schedule_blocks", "appointments")
+        ):
+            queries.append(statement)
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            tok = await _login(ac, seeded["admin_email"], seeded["password"])
+            headers = {"Authorization": f"Bearer {tok}"}
+            params = {
+                "professional_id": seeded["professional_id"],
+                "service_id": seeded["service_id"],
+                "from": day_str,
+                "to": day_str,
+            }
+
+            p_ver_key = build_professional_version_key(cid, pid)
+            c_ver_key = build_clinic_version_key(cid)
+
+            # 1. Empty Redis: 1st call MISS (queries DB + initializes counters != 0), 2nd call HIT
+            await app.state.redis.flushall()
+            queries.clear()
+            r1 = await ac.get("/api/v1/availability", headers=headers, params=params)
+            assert r1.status_code == 200
+            assert len(r1.json()["slots"]) == 2
+            assert len(queries) == 3  # working_hours + schedule_blocks + appointments
+
+            pv1 = int(await app.state.redis.get(p_ver_key))
+            cv1 = int(await app.state.redis.get(c_ver_key))
+            assert pv1 > 0
+            assert cv1 > 0
+
+            queries.clear()
+            r2 = await ac.get("/api/v1/availability", headers=headers, params=params)
+            assert r2.status_code == 200
+            assert len(r2.json()["slots"]) == 2
+            assert len(queries) == 0  # pure cache HIT!
+
+            # 2. FLUSHALL mid-use -> next call MISS + auto-reinit, following call HIT
+            await app.state.redis.flushall()
+            queries.clear()
+            r3 = await ac.get("/api/v1/availability", headers=headers, params=params)
+            assert r3.status_code == 200
+            assert len(queries) == 3
+            pv2 = int(await app.state.redis.get(p_ver_key))
+            cv2 = int(await app.state.redis.get(c_ver_key))
+            assert pv2 != pv1
+
+            queries.clear()
+            r4 = await ac.get("/api/v1/availability", headers=headers, params=params)
+            assert r4.status_code == 200
+            assert len(queries) == 0  # HIT again without any bump!
+
+            # 3. Bump after init -> invalidates cache (MISS, then HIT)
+            await AvailabilityCache(app.state.redis).bump_professional(cid, pid)
+            queries.clear()
+            r5 = await ac.get("/api/v1/availability", headers=headers, params=params)
+            assert r5.status_code == 200
+            assert len(queries) == 3
+
+            queries.clear()
+            r6 = await ac.get("/api/v1/availability", headers=headers, params=params)
+            assert r6.status_code == 200
+            assert len(queries) == 0
+
+            # 4. Evict counter manually while stale day key remains -> MUST NOT serve stale data!
+            pv3 = int(await app.state.redis.get(p_ver_key))
+            cv3 = int(await app.state.redis.get(c_ver_key))
+            stale_key = build_availability_cache_key(
+                clinic_id=cid,
+                professional_id=pid,
+                prof_version=pv3,
+                clinic_version=cv3,
+                service_id=sid,
+                day=target_day,
+            )
+            # Put an empty/stale payload in stale_key and delete only the prof version counter
+            await app.state.redis.set(stale_key, "[]", ex=30)
+            await app.state.redis.delete(p_ver_key)
+
+            queries.clear()
+            r_evicted = await ac.get("/api/v1/availability", headers=headers, params=params)
+            assert r_evicted.status_code == 200
+            assert len(r_evicted.json()["slots"]) == 2  # NOT stale "[]"
+            assert len(queries) == 3
+            pv4 = int(await app.state.redis.get(p_ver_key))
+            assert pv4 != pv3
+
+            # 5. Concurrent SET NX initialization -> single winning value, no error
+            await app.state.redis.delete(p_ver_key, c_ver_key)
+            cache = AvailabilityCache(app.state.redis)
+            dummy_slot = AvailabilitySlotResponse(
+                starts_at=datetime(2026, 12, 10, 12, 0, tzinfo=UTC),
+                ends_at=datetime(2026, 12, 10, 12, 30, tzinfo=UTC),
+            )
+            await asyncio.gather(
+                cache.set_day_slots(
+                    clinic_id=cid,
+                    professional_id=pid,
+                    service_id=sid,
+                    day=target_day,
+                    slots=[dummy_slot],
+                ),
+                cache.set_day_slots(
+                    clinic_id=cid,
+                    professional_id=pid,
+                    service_id=sid,
+                    day=target_day,
+                    slots=[dummy_slot],
+                ),
+            )
+            winner_pv = int(await app.state.redis.get(p_ver_key))
+            winner_cv = int(await app.state.redis.get(c_ver_key))
+            assert winner_pv > 0
+            assert winner_cv > 0
+    finally:
+        event.remove(tenant_engine.sync_engine, "before_cursor_execute", _count_sql)
+        await dispose_engines()
