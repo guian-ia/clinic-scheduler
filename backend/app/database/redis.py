@@ -16,4 +16,4 @@ def create_redis_client(
         socket_timeout=socket_timeout,
         decode_responses=True,
     )
-    return aioredis.Redis(connection_pool=pool, auto_close_connection_pool=True)
+    return aioredis.Redis(connection_pool=pool)
