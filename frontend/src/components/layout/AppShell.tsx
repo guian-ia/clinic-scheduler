@@ -75,6 +75,33 @@ export function AppShell({
 
   return (
     <AuthGuard>
+      {user && user.clinic_id === null ? (
+        <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4 py-10">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 text-center shadow-xs sm:p-8">
+            <div className="mx-auto mb-4 flex h-11 w-11 items-center justify-center rounded-xl bg-teal-700 text-sm font-bold text-white">
+              SP
+            </div>
+            <h1 className="text-lg font-bold text-slate-900">Conta da Plataforma</h1>
+            <p className="mt-2 text-sm text-slate-600">
+              Esta conta é da plataforma e não pertence a uma clínica. As telas da clínica não estão disponíveis para este usuário.
+            </p>
+            <p className="mt-2 text-xs text-slate-500">
+              {user.full_name} · {ROLE_LABELS[user.role]}
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                void handleLogout();
+              }}
+              disabled={loggingOut}
+              className="mt-6 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              <LogOut className="h-4 w-4" aria-hidden="true" />
+              <span>{loggingOut ? "Saindo..." : "Sair"}</span>
+            </button>
+          </div>
+        </div>
+      ) : (
       <div className="min-h-screen bg-slate-50 text-slate-900">
       {/* Drawer móvel */}
       {mobileMenuOpen ? (
@@ -227,6 +254,7 @@ export function AppShell({
         </div>
       </div>
       </div>
+      )}
     </AuthGuard>
   );
 }

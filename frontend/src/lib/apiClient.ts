@@ -87,23 +87,58 @@ function parseValidationErrors(raw: unknown): ValidationFieldError[] {
   return parsed;
 }
 
-function defaultMessageForStatus(status: number): string {
+const RAW_ENGLISH_HTTP_DETAILS = new Set([
+  "not found",
+  "internal server error",
+  "method not allowed",
+  "bad gateway",
+  "service unavailable",
+  "gateway timeout",
+  "unauthorized",
+  "forbidden",
+  "unprocessable entity",
+  "unprocessable content",
+  "too many requests",
+  "bad request",
+]);
+
+function defaultMessageForStatus(status: number, code?: string): string {
+  if (status === 401 && (code === "authentication_failed" || code === "invalid_credentials")) {
+    return "E-mail ou senha inválidos.";
+  }
+  if (status >= 500) {
+    return "Não foi possível conectar ao servidor. Tente novamente.";
+  }
   switch (status) {
     case 401:
       return "Sua sessão expirou ou as credenciais são inválidas.";
     case 403:
       return "Você não tem permissão para realizar esta operação.";
     case 404:
-      return "O recurso solicitado não foi encontrado.";
+      return "Recurso não encontrado.";
     case 422:
-      return "Verifique os dados informados e tente novamente.";
+      return "Verifique os dados informados.";
     case 429:
-      return "Muitas tentativas em sequência. Aguarde alguns instantes e tente novamente.";
-    case 503:
-      return "O serviço está temporariamente indisponível. Tente novamente em instantes.";
+      return "Muitas tentativas. Aguarde alguns minutos.";
     default:
       return "Não foi possível concluir a requisição. Tente novamente em instantes.";
   }
+}
+
+function resolveFriendlyDetail(status: number, code: string, rawDetail: unknown): string {
+  if (status === 401 && (code === "authentication_failed" || code === "invalid_credentials")) {
+    return "E-mail ou senha inválidos.";
+  }
+  if (status === 404 || status >= 500) {
+    return defaultMessageForStatus(status, code);
+  }
+  if (typeof rawDetail === "string") {
+    const trimmed = rawDetail.trim();
+    if (trimmed.length > 0 && !RAW_ENGLISH_HTTP_DETAILS.has(trimmed.toLowerCase())) {
+      return trimmed;
+    }
+  }
+  return defaultMessageForStatus(status, code);
 }
 
 export async function parseProblemDetail(response: Response): Promise<ProblemDetail> {
@@ -139,18 +174,18 @@ export async function parseProblemDetail(response: Response): Promise<ProblemDet
     return fallback;
   }
 
+  const resolvedStatus = typeof parsedJson.status === "number" ? parsedJson.status : response.status;
+  const resolvedCode =
+    typeof parsedJson.code === "string" && parsedJson.code.trim().length > 0
+      ? parsedJson.code
+      : fallback.code;
+
   return {
     type: typeof parsedJson.type === "string" ? parsedJson.type : fallback.type,
     title: typeof parsedJson.title === "string" ? parsedJson.title : fallback.title,
-    status: typeof parsedJson.status === "number" ? parsedJson.status : response.status,
-    detail:
-      typeof parsedJson.detail === "string" && parsedJson.detail.trim().length > 0
-        ? parsedJson.detail
-        : fallback.detail,
-    code:
-      typeof parsedJson.code === "string" && parsedJson.code.trim().length > 0
-        ? parsedJson.code
-        : fallback.code,
+    status: resolvedStatus,
+    detail: resolveFriendlyDetail(resolvedStatus, resolvedCode, parsedJson.detail),
+    code: resolvedCode,
     request_id:
       typeof parsedJson.request_id === "string"
         ? parsedJson.request_id
@@ -250,7 +285,7 @@ export class ApiClient {
         throw new ApiError({
           status: 503,
           code: "request_timeout",
-          detail: "Tempo limite excedido ao comunicar com o servidor. Tente novamente.",
+          detail: "Não foi possível conectar ao servidor. Tente novamente.",
           requestId,
           isTimeout: true,
         });
@@ -269,7 +304,7 @@ export class ApiClient {
       throw new ApiError({
         status: 503,
         code: "network_unavailable",
-        detail: "Não foi possível conectar ao servidor. Verifique sua conexão e tente novamente.",
+        detail: "Não foi possível conectar ao servidor. Tente novamente.",
         requestId,
         isNetworkError: true,
       });
