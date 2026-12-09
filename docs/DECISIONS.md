@@ -249,5 +249,15 @@ Aplicando `@threat-modeling-expert` e `@secrets-management` sobre o DDL e infrae
   - **Segredos apenas em runtime:** credenciais e segredos (`JWT_SECRET`, senhas de banco/Redis, chaves de criptografia) entram nos contêineres exclusivamente via `env_file` / `environment` do Docker Compose em tempo de execução, nunca via `COPY` ou `ARG`/`ENV` na imagem.
   - **`NEXT_PUBLIC_API_URL` no build:** `NEXT_PUBLIC_API_URL` é uma variável pública injetada via `ARG`/`ENV` no estágio de build do Next.js (`frontend/Dockerfile`) e embutida no bundle gerado; qualquer alteração nessa URL exige rebuild da imagem `frontend`.
 
+---
+
+## ADR-027 — Normalização de URL `/api/v1`, Erros em `pt-BR` e Conta de Plataforma sem Clínica (Bloco 4.1.4)
+
+- **Contexto:** Quando `NEXT_PUBLIC_API_URL` incluía o sufixo `/api/v1` (ex.: `http://localhost:8000/api/v1`), `buildApiUrl("/api/v1/auth/login")` gerava `/api/v1/api/v1/auth/login`, causando `404 Not Found` no FastAPI e exibindo `"Not Found"` em inglês na UI. Além disso, contas `super_admin` possuem `clinic_id = null` e não devem acessar telas operacionais de clínica.
+- **Decisão:**
+  - `buildApiUrl` (`frontend/src/lib/env.ts`) é o ponto único de construção de URL e remove duplicação de `/api/v1` quando `NEXT_PUBLIC_API_URL` já termina em `/api/v1` (com ou sem barra final).
+  - `parseProblemDetail` e `ApiClient` (`frontend/src/lib/apiClient.ts`) garantem mapeamento integral para mensagens em português brasileiro (nunca expondo textos técnicos crus em inglês como `"Not Found"` ou `"Internal Server Error"`).
+  - Quando `/api/v1/auth/me` retorna `clinic_id === null` (ex.: `super_admin`), `AppShell` exibe uma tela dedicada informando que a conta é da plataforma e oferecendo apenas o botão `"Sair"`, sem acionar refresh nem logout automático.
+
 
 

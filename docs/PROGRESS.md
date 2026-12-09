@@ -144,3 +144,14 @@ Este arquivo registra a execução fase a fase de acordo com `docs/SPEC.md` §14
   - `frontend/.dockerignore` e `backend/.dockerignore` isolando `node_modules`, `.next`, caches Python/Node, `.git` e `.env` / `.env.*` (mantendo `.env.example`, `package-lock.json`, `next.config.ts`, `tests/`, `alembic/`, `scripts/`, `requirements*.txt` e `pyproject.toml`).
   - Estimativa local de contexto do frontend reduzida de **725,14 MB (32.265 arquivos)** para **447,67 KB / 0,44 MB (49 arquivos)**.
   - Registro do `ADR-026` em `docs/DECISIONS.md` sobre segredos estritamente em runtime (`env_file`/`environment`) e necessidade de rebuild do frontend quando `NEXT_PUBLIC_API_URL` mudar.
+
+---
+
+## Fase 4 — Bloco 4.1.4: Correção de Integração Real Frontend ↔ Backend
+
+- **Status:** Correções e testes implementados em `frontend/` e documentados (`ADR-027`); commit/branch e validação ao vivo contra o backend pendentes das permissões de ambiente.
+- **Entregáveis:**
+  - `frontend/src/lib/env.ts`: `buildApiUrl` normaliza `NEXT_PUBLIC_API_URL` sem duplicar `/api/v1`.
+  - `frontend/src/lib/apiClient.ts`: mapeamento completo de erros (`401 authentication_failed`, `404`, `422`, `429`, `5xx`/rede/timeout) para mensagens em `pt-BR` sem textos crus em inglês.
+  - `frontend/src/components/layout/AppShell.tsx`: tela dedicada em `pt-BR` com botão `"Sair"` para usuários sem clínica (`clinic_id === null`, ex.: `super_admin`).
+  - `frontend/src/tests/fixtures/backend-routes.json`, `apiClientAndRedirect.test.ts` e `authSession.test.tsx`: teste de contrato contra snapshot das rotas reais do backend e testes de URL/erros/`super_admin`.
