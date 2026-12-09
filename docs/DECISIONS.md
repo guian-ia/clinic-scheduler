@@ -239,5 +239,15 @@ Aplicando `@threat-modeling-expert` e `@secrets-management` sobre o DDL e infrae
 - **Contexto:** Verificado dentro de `api-dev` que `zoneinfo.TZPATH` inicia em `/usr/share/zoneinfo` (existente, contendo `America/Sao_Paulo`) com `PYTHONTZPATH=None`, tendo prioridade sobre o pacote Python `tzdata==2026.6` (`IANA_VERSION=2026f`).
 - **Decisão:** Estratégia atual mantida sem alteração automática (conforme regra do 3C.2.4), ficando registradas para decisão do responsável as opções: (a) manter `/usr/share/zoneinfo` do SO como primário com `tzdata` de fallback; (b) definir `PYTHONTZPATH=""` ou apontar `PYTHONTZPATH` para o pacote `tzdata` para reprodutibilidade estrita por `requirements.txt`; ou (c) remover `tzdata` do SO na imagem.
 
+---
+
+## ADR-026 — Isolamento de Contexto Docker e Segredos em Runtime (`.dockerignore`)
+
+- **Contexto:** Sem `.dockerignore` por serviço, o `COPY . .` dos Dockerfiles incluía `node_modules`, `.next`, caches locais e eventuais arquivos `.env*` locais no contexto de build (725+ MB no frontend), gerando risco de vazamento de segredos na imagem e lentidão no build.
+- **Decisão:**
+  - Adicionados `frontend/.dockerignore` e `backend/.dockerignore` excluindo dependências locais, artefatos de build/cache, `.git` e qualquer `.env` / `.env.*` (preservando `.env.example`, `package-lock.json`, `next.config.ts`, `tests/`, `alembic/`, `scripts/`, `requirements*.txt` e `pyproject.toml`).
+  - **Segredos apenas em runtime:** credenciais e segredos (`JWT_SECRET`, senhas de banco/Redis, chaves de criptografia) entram nos contêineres exclusivamente via `env_file` / `environment` do Docker Compose em tempo de execução, nunca via `COPY` ou `ARG`/`ENV` na imagem.
+  - **`NEXT_PUBLIC_API_URL` no build:** `NEXT_PUBLIC_API_URL` é uma variável pública injetada via `ARG`/`ENV` no estágio de build do Next.js (`frontend/Dockerfile`) e embutida no bundle gerado; qualquer alteração nessa URL exige rebuild da imagem `frontend`.
+
 
 

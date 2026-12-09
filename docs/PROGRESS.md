@@ -134,3 +134,13 @@ Este arquivo registra a execução fase a fase de acordo com `docs/SPEC.md` §14
   - **Item 2 (Origem IANA):** diagnosticado em `api-dev` que `/usr/share/zoneinfo` tem prioridade em `TZPATH` (`PYTHONTZPATH=None`), com `tzdata==2026.6` (`IANA_VERSION=2026f`) como fallback (`ADR-025`).
   - **Item 3 (Revisão de fuso):** completados testes dinâmicos históricos de `America/Sao_Paulo` (2018/2019 com `FixedClock` e janela cruzando transição), testes de gap (`America/New_York`, `America/Santiago`, `Australia/Sydney`) e prova de independência de `os.environ["TZ"]` para `America/Manaus`.
   - **Item 4 (Invariante 24 h + limite inferior `starts_at`):** adicionados `MAX_APPOINTMENT_SPAN = timedelta(hours=24)`, `validate_appointment_span`, `ck_appointments_max_span_24h` (`0003_appointment_max_span_check`), limite inferior `starts_at > window_start_utc - MAX_APPOINTMENT_SPAN` em `AvailabilityRepository` e prova de equivalência + `EXPLAIN` realista (`238.896` agendamentos: buffers `429 -> 5..14`, tempo `3.775..7.222 ms -> 0.115..0.232 ms`).
+
+---
+
+## Fase 4 — Infraestrutura de Build: `.dockerignore` por Serviço
+
+- **Status:** Arquivos e documentação criados na branch `phase-4/frontend-preview` (verificação Docker em imagem e commit local sujeitos às permissões do ambiente).
+- **Entregáveis:**
+  - `frontend/.dockerignore` e `backend/.dockerignore` isolando `node_modules`, `.next`, caches Python/Node, `.git` e `.env` / `.env.*` (mantendo `.env.example`, `package-lock.json`, `next.config.ts`, `tests/`, `alembic/`, `scripts/`, `requirements*.txt` e `pyproject.toml`).
+  - Estimativa local de contexto do frontend reduzida de **725,14 MB (32.265 arquivos)** para **447,67 KB / 0,44 MB (49 arquivos)**.
+  - Registro do `ADR-026` em `docs/DECISIONS.md` sobre segredos estritamente em runtime (`env_file`/`environment`) e necessidade de rebuild do frontend quando `NEXT_PUBLIC_API_URL` mudar.
