@@ -8,6 +8,16 @@ TimeWindow = tuple[datetime, datetime]
 BusyInterval = tuple[datetime, datetime]
 BookingMode = Literal["normal", "walk_in"]
 
+MAX_APPOINTMENT_SPAN = timedelta(hours=24)
+
+
+def validate_appointment_span(starts_at: datetime, occupied_until: datetime) -> None:
+    """Enforce global domain invariant: occupied_until - starts_at <= MAX_APPOINTMENT_SPAN."""
+    if occupied_until <= starts_at:
+        raise ValueError("occupied_until deve ser posterior a starts_at.")
+    if (occupied_until - starts_at) > MAX_APPOINTMENT_SPAN:
+        raise ValueError("Duração total ocupada do agendamento não pode exceder 24 horas.")
+
 
 def intervals_overlap(
     a_start: datetime,
@@ -44,6 +54,10 @@ def validate_booking_interval(
     else:
         align = enforce_grid_alignment
         buffer_in_wh = enforce_buffer_in_working_hours
+
+    total_span = timedelta(minutes=duration_minutes + buffer_minutes)
+    if total_span > MAX_APPOINTMENT_SPAN:
+        return False, "exceeds_max_appointment_span"
 
     candidate_end = candidate_start + timedelta(minutes=duration_minutes)
     candidate_occupied_until = candidate_end + timedelta(minutes=buffer_minutes)

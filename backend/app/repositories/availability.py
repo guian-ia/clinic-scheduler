@@ -16,6 +16,7 @@ from app.models import (
     Service,
     WorkingHour,
 )
+from app.services.scheduling_rules import MAX_APPOINTMENT_SPAN
 
 
 class AvailabilityRepository:
@@ -111,12 +112,14 @@ class AvailabilityRepository:
         window_end_utc: datetime,
     ) -> list[tuple[datetime, datetime]]:
         inactive_statuses = tuple(s.value for s in SLOT_RELEASING_STATUSES)
+        lower_bound_utc = window_start_utc - MAX_APPOINTMENT_SPAN
         stmt = (
             select(Appointment.starts_at, Appointment.occupied_until)
             .where(
                 Appointment.clinic_id == clinic_id,
                 Appointment.professional_id == professional_id,
                 Appointment.status.notin_(inactive_statuses),
+                Appointment.starts_at > lower_bound_utc,
                 Appointment.occupied_until > window_start_utc,
                 Appointment.starts_at < window_end_utc,
             )
