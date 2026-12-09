@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -73,6 +73,8 @@ class ClinicUpdateRequest(BaseModel):
         if value is None:
             return None
         cleaned = value.strip()
+        if cleaned not in available_timezones():
+            raise ValueError("Fuso horário IANA inválido.")
         try:
             ZoneInfo(cleaned)
         except ZoneInfoNotFoundError as exc:
