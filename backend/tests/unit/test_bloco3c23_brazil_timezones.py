@@ -7,7 +7,14 @@ from zoneinfo import ZoneInfo, available_timezones
 import pytest
 from pydantic import ValidationError
 
-from app.core.appointments import is_ambiguous_local_time, local_wall_time_to_utc
+from app.core.appointments import (
+    ensure_min_booking_notice,
+    ensure_not_in_past,
+    ensure_within_booking_horizon,
+    is_ambiguous_local_time,
+    local_wall_time_to_utc,
+)
+from app.core.clock import FixedClock
 from app.models.platform import Clinic
 from app.schemas.clinic import ClinicUpdateRequest
 from app.services.scheduling_rules import generate_grid_slots_for_window, validate_booking_interval
@@ -130,12 +137,61 @@ def test_brazil_historical_dst_2018_2019_sao_paulo() -> None:
         )
         assert ok is True
 
-    # Historical fall-back: ambiguous local time in Feb/2019
+    # Historical fall-back: ambiguous local time in Feb/2019 + crossing window with FixedClock
     ambig_local = (fall_utc + timedelta(minutes=15)).astimezone(tz)
     assert is_ambiguous_local_time(ambig_local.date(), ambig_local.time(), tz_name) is True
     fb0 = local_wall_time_to_utc(ambig_local.date(), ambig_local.time(), tz_name, fold=0)
     fb1 = local_wall_time_to_utc(ambig_local.date(), ambig_local.time(), tz_name, fold=1)
     assert fb1 - fb0 == timedelta(hours=1)
+
+    # Crossing window across historical spring-forward (pre-transition -> post-transition)
+    sp_day = spring_utc.astimezone(tz).date()
+    sp_start = local_wall_time_to_utc(
+        (spring_utc - timedelta(minutes=30)).astimezone(tz).date(),
+        (spring_utc - timedelta(minutes=30)).astimezone(tz).time().replace(second=0, microsecond=0),
+        tz_name,
+        fold=0,
+        nonexistent_policy="shift_forward",
+    )
+    sp_end = local_wall_time_to_utc(
+        sp_day,
+        (spring_utc + timedelta(minutes=60)).astimezone(tz).time().replace(second=0, microsecond=0),
+        tz_name,
+        fold=1,
+        nonexistent_policy="shift_forward",
+    )
+    sp_slots = generate_grid_slots_for_window(
+        window_start=sp_start,
+        window_end=sp_end,
+        duration_minutes=30,
+        buffer_minutes=0,
+        slot_step_minutes=30,
+        blocks=[],
+        occupied_appointments=[],
+    )
+    sp_starts = [s[0] for s in sp_slots]
+    assert sp_starts == sorted(sp_starts)
+    assert len(sp_starts) == len(set(sp_starts))
+    assert any(s < spring_utc for s in sp_starts)
+    assert any(s >= spring_utc for s in sp_starts)
+
+    clock_hist = FixedClock(sp_start - timedelta(days=1))
+    for s_start, _ in sp_slots:
+        ensure_not_in_past(s_start, clock=clock_hist)
+        ensure_min_booking_notice(s_start, min_notice_minutes=30, clock=clock_hist)
+        ensure_within_booking_horizon(s_start, horizon_days=30, clock=clock_hist)
+        ok, reason = validate_booking_interval(
+            candidate_start=s_start,
+            duration_minutes=30,
+            buffer_minutes=0,
+            working_windows=[(sp_start, sp_end)],
+            blocks=[],
+            occupied_appointments=[],
+            slot_step_minutes=30,
+            grid_origin=sp_start,
+            mode="normal",
+        )
+        assert ok is True, reason
 
 
 def test_clinic_timezone_validation_default_and_tzdata_package() -> None:

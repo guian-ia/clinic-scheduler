@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import time as pytime
 import uuid
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, time, timedelta
@@ -364,3 +365,128 @@ async def test_dst_end_to_end_availability_to_booking_persistence(tz_name: str) 
                         )
                     )
                 await ts.flush()
+
+
+@pytest.mark.parametrize(
+    "tz_name",
+    ["America/New_York", "America/Santiago", "Australia/Sydney"],
+)
+async def test_dst_gap_availability_omits_nonexistent_and_booking_rejects_gap(
+    tz_name: str,
+) -> None:
+    """Verify gap wall times are rejected on booking and shift_forward slots persist cleanly."""
+    tz = ZoneInfo(tz_name)
+    spring_utc, _ = _find_2027_transitions(tz_name)
+    pre_local = (spring_utc - timedelta(minutes=1)).astimezone(tz)
+    gap_dt = datetime.combine(pre_local.date(), pre_local.time()) + timedelta(minutes=16)
+    gap_day = gap_dt.date()
+    gap_start_t = gap_dt.time().replace(second=0, microsecond=0)
+    gap_end_t = (gap_dt + timedelta(hours=2)).time().replace(second=0, microsecond=0)
+
+    # Nonexistent wall time must be rejected when nonexistent_policy='raise'
+    with pytest.raises(ValueError, match="inexistente"):
+        local_wall_time_to_utc(gap_day, gap_start_t, tz_name, fold=0, nonexistent_policy="raise")
+
+    # Clinic WorkingHour starts inside the nonexistent gap -> AvailabilityService shifts forward
+    seeded = await _seed_and_login(
+        timezone_name=tz_name,
+        start_t=gap_start_t,
+        end_t=gap_end_t,
+        weekday=gap_day.weekday(),
+        slot_step_minutes=30,
+    )
+    app = create_app()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+        tok = (
+            await ac.post(
+                "/api/v1/auth/login",
+                json={"email": seeded["email"], "password": seeded["password"]},
+            )
+        ).json()["access_token"]
+        resp = await ac.get(
+            "/api/v1/availability",
+            headers={"Authorization": f"Bearer {tok}"},
+            params={
+                "professional_id": seeded["professional_id"],
+                "service_id": seeded["service_id"],
+                "from": gap_day.isoformat(),
+                "to": gap_day.isoformat(),
+            },
+        )
+        assert resp.status_code == 200
+        slots = [
+            datetime.fromisoformat(s["starts_at"].replace("Z", "+00:00"))
+            for s in resp.json()["slots"]
+        ]
+        expected_shifted = local_wall_time_to_utc(
+            gap_day, gap_start_t, tz_name, fold=0, nonexistent_policy="shift_forward"
+        )
+        assert slots[0] == expected_shifted
+        # Offered slot persists cleanly via RLS
+        cid = uuid.UUID(seeded["clinic_id"])
+        async with tenant_sessionmaker() as ts, ts.begin():
+            await ts.execute(
+                text("SELECT set_config('app.clinic_id', :cid, true)"), {"cid": str(cid)}
+            )
+            ts.add(
+                Appointment(
+                    clinic_id=cid,
+                    patient_id=uuid.UUID(seeded["patient_id"]),
+                    professional_id=uuid.UUID(seeded["professional_id"]),
+                    service_id=uuid.UUID(seeded["service_id"]),
+                    starts_at=slots[0],
+                    ends_at=slots[0] + timedelta(minutes=30),
+                    occupied_until=slots[0] + timedelta(minutes=30),
+                    status="confirmado",
+                    source="staff",
+                )
+            )
+            await ts.flush()
+
+
+async def test_availability_independent_of_process_tz_env() -> None:
+    """Availability for America/Manaus is unaffected by process TZ env (e.g. Asia/Tokyo)."""
+    target_day = datetime(2027, 6, 15, tzinfo=UTC).date()
+    seeded = await _seed_and_login(
+        timezone_name="America/Manaus",
+        start_t=time(8, 0),
+        end_t=time(9, 0),
+        weekday=target_day.weekday(),
+        slot_step_minutes=30,
+    )
+    app = create_app()
+    old_tz = os.environ.get("TZ")
+    try:
+        os.environ["TZ"] = "Asia/Tokyo"
+        if hasattr(pytime, "tzset"):
+            pytime.tzset()
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            tok = (
+                await ac.post(
+                    "/api/v1/auth/login",
+                    json={"email": seeded["email"], "password": seeded["password"]},
+                )
+            ).json()["access_token"]
+            resp = await ac.get(
+                "/api/v1/availability",
+                headers={"Authorization": f"Bearer {tok}"},
+                params={
+                    "professional_id": seeded["professional_id"],
+                    "service_id": seeded["service_id"],
+                    "from": target_day.isoformat(),
+                    "to": target_day.isoformat(),
+                },
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["timezone"] == "America/Manaus"
+            # 08:00 Manaus (-04:00) == 12:00Z regardless of process TZ=Asia/Tokyo
+            assert body["slots"][0]["starts_at"] == "2027-06-15T12:00:00Z"
+    finally:
+        if old_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old_tz
+        if hasattr(pytime, "tzset"):
+            pytime.tzset()
