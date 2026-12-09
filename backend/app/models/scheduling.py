@@ -38,6 +38,10 @@ class Appointment(Base):
             name="valid_time_range",
         ),
         CheckConstraint(
+            "occupied_until - starts_at <= INTERVAL '24 hours'",
+            name="max_span_24h",
+        ),
+        CheckConstraint(
             "(payment_type = 'convenio') = (insurance_id IS NOT NULL)",
             name="convenio_requires_insurance",
         ),
