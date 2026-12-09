@@ -8,6 +8,7 @@ import {
   BriefcaseMedical,
   CalendarDays,
   LayoutDashboard,
+  LogOut,
   Menu,
   Settings,
   Stethoscope,
@@ -15,8 +16,17 @@ import {
   X,
 } from "lucide-react";
 
-import { DEMO_ROLE_LABELS, cn } from "@/lib/formatters";
-import type { DemoRole } from "@/types/clinic";
+import { AuthGuard } from "@/components/auth/AuthGuard";
+import { useAuth } from "@/context/AuthContext";
+import { cn } from "@/lib/formatters";
+import type { UserRole } from "@/types/auth";
+
+const ROLE_LABELS: Record<UserRole, string> = {
+  super_admin: "Super Administrador",
+  clinic_admin: "Administrador da Clínica",
+  professional: "Profissional",
+  receptionist: "Recepção",
+};
 
 interface NavItem {
   href: string;
@@ -44,10 +54,28 @@ export function AppShell({
 }) {
   const pathname = usePathname();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [demoRole, setDemoRole] = useState<DemoRole>("clinic_admin");
+  const [loggingOut, setLoggingOut] = useState(false);
+  const { user, logout } = useAuth();
+
+  if (pathname === "/login") {
+    return <>{children}</>;
+  }
+
+  async function handleLogout() {
+    if (loggingOut) {
+      return;
+    }
+    setLoggingOut(true);
+    try {
+      await logout();
+    } finally {
+      setLoggingOut(false);
+    }
+  }
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900">
+    <AuthGuard>
+      <div className="min-h-screen bg-slate-50 text-slate-900">
       {/* Drawer móvel */}
       {mobileMenuOpen ? (
         <div className="fixed inset-0 z-40 flex lg:hidden" role="dialog" aria-modal="true" aria-label="Menu de navegação">
@@ -171,22 +199,24 @@ export function AppShell({
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
-                <label htmlFor="demo-role-select" className="text-xs font-medium text-slate-600">
-                  Perfil visual:
-                </label>
-                <select
-                  id="demo-role-select"
-                  value={demoRole}
-                  onChange={(event) => setDemoRole(event.target.value as DemoRole)}
-                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 focus:border-teal-600 focus:outline-none"
+              <div className="flex items-center gap-3">
+                {user ? (
+                  <div className="hidden text-right sm:block">
+                    <p className="text-xs font-semibold text-slate-900">{user.full_name}</p>
+                    <p className="text-[11px] text-slate-500">{ROLE_LABELS[user.role]}</p>
+                  </div>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => {
+                    void handleLogout();
+                  }}
+                  disabled={loggingOut}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-60"
                 >
-                  {(Object.keys(DEMO_ROLE_LABELS) as DemoRole[]).map((roleKey) => (
-                    <option key={roleKey} value={roleKey}>
-                      {DEMO_ROLE_LABELS[roleKey]}
-                    </option>
-                  ))}
-                </select>
+                  <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{loggingOut ? "Saindo..." : "Sair"}</span>
+                </button>
               </div>
             </div>
           </header>
@@ -196,6 +226,7 @@ export function AppShell({
           </main>
         </div>
       </div>
-    </div>
+      </div>
+    </AuthGuard>
   );
 }
