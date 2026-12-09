@@ -1063,6 +1063,7 @@ async def test_availability_redis_version_init_flush_eviction_and_concurrency() 
             pv2 = int(await app.state.redis.get(p_ver_key))
             cv2 = int(await app.state.redis.get(c_ver_key))
             assert pv2 != pv1
+            assert cv2 != cv1
 
             queries.clear()
             r4 = await ac.get("/api/v1/availability", headers=headers, params=params)
