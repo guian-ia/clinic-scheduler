@@ -155,3 +155,14 @@ Este arquivo registra a execução fase a fase de acordo com `docs/SPEC.md` §14
   - `frontend/src/lib/apiClient.ts`: mapeamento completo de erros (`401 authentication_failed`, `404`, `422`, `429`, `5xx`/rede/timeout) para mensagens em `pt-BR` sem textos crus em inglês.
   - `frontend/src/components/layout/AppShell.tsx`: tela dedicada em `pt-BR` com botão `"Sair"` para usuários sem clínica (`clinic_id === null`, ex.: `super_admin`).
   - `frontend/src/tests/fixtures/backend-routes.json`, `apiClientAndRedirect.test.ts` e `authSession.test.tsx`: teste de contrato contra snapshot das rotas reais do backend e testes de URL/erros/`super_admin`.
+
+---
+
+## Fase 4 / Dev — Seed de Desenvolvimento (`backend/scripts/seed_dev.py`)
+
+- **Status:** Implementado na branch `phase-dev/seed` (aguardando execução em container Docker / `api-dev` fora do sandbox).
+- **Entregáveis:**
+  - `backend/scripts/seed_dev.py`: seed idempotente em transação única (`platform_sessionmaker`) com guarda `ENV in ("development", "test")`, senha via `SEED_PASSWORD` (Argon2id), planos (`Starter`, `Profissional`, `Business`), 3 clínicas (`Clínica Vida Plena` ativa em `America/Sao_Paulo`, `Odonto Sorriso` trial em `America/Manaus`, `Clínica Horizonte` suspensa), usuários, especialidades, profissionais, serviços, vínculos, salas, convênios, expediente, bloqueio e pacientes criptografados (`EncryptedBytes`, sem CPF/RG) + consentimentos.
+  - `backend/tests/unit/test_seed_dev_guard.py` e `backend/tests/integration/test_seed_dev_integration.py`: cobertura da guarda de ambiente, idempotência, isolamento RLS, login/me, rotas do Bloco 3B e `GET /api/v1/availability`.
+  - `.env.example` (`SEED_PASSWORD=Dev@123456`), `docs/DECISIONS.md` (`ADR-028`) e documentação de execução (`docker compose exec api python -m scripts.seed_dev`).
+  - **Nota sobre agendamentos:** não incluídos nesta etapa; serão adicionados após o Bloco 3C.3 utilizando o próprio `BookingService`.

@@ -28,3 +28,13 @@ docker compose exec db psql -U clinic_owner -d clinic -c "SELECT rolname, rolsup
 ## Variáveis de Ambiente
 
 Consulte `.env.example`. Em `ENV=staging` ou `ENV=production`, a API exige segredos não-padrão com tamanho mínimo (`JWT_SECRET >= 64` chars, `DATA_ENCRYPTION_KEY` base64 de 32 bytes, `METRICS_TOKEN`, e senhas distintas para `POSTGRES_PASSWORD`, `APP_DB_PASSWORD` e `PLATFORM_DB_PASSWORD`).
+
+## Seed de Desenvolvimento (Somente `development` / `test`)
+
+Defina `SEED_PASSWORD` (mínimo 10 caracteres) no `.env` e execute:
+
+```bash
+docker compose exec api python -m scripts.seed_dev
+```
+
+O script é idempotente, recusa execução quando `ENV` não é `development` ou `test` e não cria `super_admin` (use `python -m scripts.create_super_admin`).

@@ -259,5 +259,16 @@ Aplicando `@threat-modeling-expert` e `@secrets-management` sobre o DDL e infrae
   - `parseProblemDetail` e `ApiClient` (`frontend/src/lib/apiClient.ts`) garantem mapeamento integral para mensagens em português brasileiro (nunca expondo textos técnicos crus em inglês como `"Not Found"` ou `"Internal Server Error"`).
   - Quando `/api/v1/auth/me` retorna `clinic_id === null` (ex.: `super_admin`), `AppShell` exibe uma tela dedicada informando que a conta é da plataforma e oferecendo apenas o botão `"Sair"`, sem acionar refresh nem logout automático.
 
+---
+
+## ADR-028 — Seed de Desenvolvimento Idempotente e Guarda de Ambiente (`scripts/seed_dev.py`)
+
+- **Contexto:** Para validar login de clínicas, catálogo, profissionais, pacientes e disponibilidade contra o FastAPI real em desenvolvimento sem usar dados reais ou `super_admin`, é necessário um script de seed reproduzível e seguro.
+- **Decisão:**
+  - **Guarda obrigatória de ambiente:** `scripts/seed_dev.py` valida `ENV in ("development", "test")` antes de inicializar qualquer engine/sessão e encerra com código `1` em `staging` ou `production`.
+  - **Segurança de credenciais:** lê `SEED_PASSWORD` do ambiente (mínimo 10 caracteres validados por `validate_password_strength`), aplica `hash_password` (Argon2id) e nunca imprime ou registra a senha em logs/saída.
+  - **Idempotência e atomicidade:** executa via `platform_sessionmaker` (`app_platform`, `BYPASSRLS`) em transação única com upsert por chaves naturais (`Plan.name`, `Clinic.slug`, `User.email`, `(clinic_id, phone_e164)` em `Patient`, etc.), garantindo contagens estáveis em reexecuções.
+  - **Agendamentos:** propositalmente adiados até a conclusão do Bloco 3C.3 para utilizar o `BookingService` oficial.
+
 
 
