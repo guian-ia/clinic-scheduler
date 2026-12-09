@@ -3,6 +3,7 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
+import redis.asyncio as aioredis
 from fastapi import APIRouter, Depends, File, Request, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,6 +13,7 @@ from app.core.errors import AuthorizationError
 from app.core.rbac import Action
 from app.core.tenancy import AuthenticatedUser
 from app.schemas.clinic import ClinicResponse, ClinicUpdateRequest
+from app.services.availability import AvailabilityCache
 from app.services.clinic import ClinicService
 
 router = APIRouter(prefix="/clinic", tags=["Clínica"])
@@ -64,6 +66,10 @@ async def update_clinic(
         ip=client_ip,
         request_id=str(request_id) if request_id is not None else None,
     )
+    await session.commit()
+    redis_client = getattr(request.app.state, "redis", None)
+    redis_arg = redis_client if isinstance(redis_client, aioredis.Redis) else None
+    await AvailabilityCache(redis_arg).bump_clinic(clinic_id)
     return ClinicResponse.model_validate(clinic)
 
 

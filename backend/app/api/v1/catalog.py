@@ -3,6 +3,7 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
+import redis.asyncio as aioredis
 from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,6 +21,7 @@ from app.schemas.catalog import (
     ServiceUpdateRequest,
 )
 from app.schemas.common import PaginatedResponse
+from app.services.availability import AvailabilityCache
 from app.services.catalog import CatalogService
 
 router = APIRouter(tags=["Catálogo"])
@@ -29,6 +31,11 @@ def _clinic_id(user: AuthenticatedUser) -> uuid.UUID:
     if user.clinic_id is None:
         raise AuthorizationError("Usuário não está vinculado a uma clínica.")
     return user.clinic_id
+
+
+def _redis_from_request(request: Request) -> aioredis.Redis | None:
+    client = getattr(request.app.state, "redis", None)
+    return client if isinstance(client, aioredis.Redis) else None
 
 
 def _register_named_routes[ModelT: (Specialty, Room, InsurancePlan)](
@@ -202,14 +209,17 @@ async def create_service(
     session: Annotated[AsyncSession, Depends(get_tenant_session)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> ServiceResponse:
+    clinic_id = _clinic_id(user)
     request_id = getattr(request.state, "request_id", None)
     created = await CatalogService(session).create_service(
-        clinic_id=_clinic_id(user),
+        clinic_id=clinic_id,
         actor_user_id=user.user_id,
         payload=payload,
         ip=client_ip,
         request_id=str(request_id) if request_id is not None else None,
     )
+    await session.commit()
+    await AvailabilityCache(_redis_from_request(request)).bump_clinic(clinic_id)
     return ServiceResponse.model_validate(created)
 
 
@@ -232,15 +242,18 @@ async def update_service(
     session: Annotated[AsyncSession, Depends(get_tenant_session)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> ServiceResponse:
+    clinic_id = _clinic_id(user)
     request_id = getattr(request.state, "request_id", None)
     updated = await CatalogService(session).update_service(
-        clinic_id=_clinic_id(user),
+        clinic_id=clinic_id,
         actor_user_id=user.user_id,
         service_id=service_id,
         payload=payload,
         ip=client_ip,
         request_id=str(request_id) if request_id is not None else None,
     )
+    await session.commit()
+    await AvailabilityCache(_redis_from_request(request)).bump_clinic(clinic_id)
     return ServiceResponse.model_validate(updated)
 
 
@@ -256,11 +269,14 @@ async def deactivate_service(
     session: Annotated[AsyncSession, Depends(get_tenant_session)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> None:
+    clinic_id = _clinic_id(user)
     request_id = getattr(request.state, "request_id", None)
     await CatalogService(session).deactivate_service(
-        clinic_id=_clinic_id(user),
+        clinic_id=clinic_id,
         actor_user_id=user.user_id,
         service_id=service_id,
         ip=client_ip,
         request_id=str(request_id) if request_id is not None else None,
     )
+    await session.commit()
+    await AvailabilityCache(_redis_from_request(request)).bump_clinic(clinic_id)

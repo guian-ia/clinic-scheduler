@@ -24,6 +24,11 @@ class AvailabilitySlotResponse(BaseModel):
 class AvailabilityResponse(BaseModel):
     """Availability slots response with clinic timezone metadata (§7.4)."""
 
+    clinic_id: uuid.UUID
+    professional_id: uuid.UUID
+    service_id: uuid.UUID
+    duration_minutes: int
+    buffer_minutes: int
     timezone: str
     slots: list[AvailabilitySlotResponse]
 

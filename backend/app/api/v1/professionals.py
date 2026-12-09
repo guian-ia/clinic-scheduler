@@ -3,6 +3,7 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
+import redis.asyncio as aioredis
 from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,6 +23,7 @@ from app.schemas.professionals import (
     WorkingHourResponse,
     WorkingHoursPutRequest,
 )
+from app.services.availability import AvailabilityCache
 from app.services.professionals import ProfessionalService
 
 router = APIRouter(prefix="/professionals", tags=["Profissionais"])
@@ -31,6 +33,11 @@ def _clinic_id(user: AuthenticatedUser) -> uuid.UUID:
     if user.clinic_id is None:
         raise AuthorizationError("Usuário não está vinculado a uma clínica.")
     return user.clinic_id
+
+
+def _redis_from_request(request: Request) -> aioredis.Redis | None:
+    client = getattr(request.app.state, "redis", None)
+    return client if isinstance(client, aioredis.Redis) else None
 
 
 def _enforce_professional_own_scope(
@@ -132,14 +139,19 @@ async def update_professional(
     session: Annotated[AsyncSession, Depends(get_tenant_session)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> ProfessionalResponse:
+    clinic_id = _clinic_id(user)
     request_id = getattr(request.state, "request_id", None)
     updated = await ProfessionalService(session).update_professional(
-        clinic_id=_clinic_id(user),
+        clinic_id=clinic_id,
         actor_user_id=user.user_id,
         professional_id=professional_id,
         payload=payload,
         ip=client_ip,
         request_id=str(request_id) if request_id is not None else None,
+    )
+    await session.commit()
+    await AvailabilityCache(_redis_from_request(request)).bump_professional(
+        clinic_id, professional_id
     )
     return ProfessionalResponse.model_validate(updated)
 
@@ -159,13 +171,18 @@ async def deactivate_professional(
     session: Annotated[AsyncSession, Depends(get_tenant_session)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> None:
+    clinic_id = _clinic_id(user)
     request_id = getattr(request.state, "request_id", None)
     await ProfessionalService(session).deactivate_professional(
-        clinic_id=_clinic_id(user),
+        clinic_id=clinic_id,
         actor_user_id=user.user_id,
         professional_id=professional_id,
         ip=client_ip,
         request_id=str(request_id) if request_id is not None else None,
+    )
+    await session.commit()
+    await AvailabilityCache(_redis_from_request(request)).bump_professional(
+        clinic_id, professional_id
     )
 
 
@@ -185,14 +202,19 @@ async def put_professional_services(
     session: Annotated[AsyncSession, Depends(get_tenant_session)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> ProfessionalServicesResponse:
+    clinic_id = _clinic_id(user)
     request_id = getattr(request.state, "request_id", None)
     service_ids = await ProfessionalService(session).set_services(
-        clinic_id=_clinic_id(user),
+        clinic_id=clinic_id,
         actor_user_id=user.user_id,
         professional_id=professional_id,
         service_ids=payload.service_ids,
         ip=client_ip,
         request_id=str(request_id) if request_id is not None else None,
+    )
+    await session.commit()
+    await AvailabilityCache(_redis_from_request(request)).bump_professional(
+        clinic_id, professional_id
     )
     return ProfessionalServicesResponse(professional_id=professional_id, service_ids=service_ids)
 
@@ -231,14 +253,19 @@ async def put_working_hours(
     session: Annotated[AsyncSession, Depends(get_tenant_session)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> list[WorkingHourResponse]:
+    clinic_id = _clinic_id(user)
     request_id = getattr(request.state, "request_id", None)
     rows = await ProfessionalService(session).replace_working_hours(
-        clinic_id=_clinic_id(user),
+        clinic_id=clinic_id,
         actor_user_id=user.user_id,
         professional_id=professional_id,
         payload=payload,
         ip=client_ip,
         request_id=str(request_id) if request_id is not None else None,
+    )
+    await session.commit()
+    await AvailabilityCache(_redis_from_request(request)).bump_professional(
+        clinic_id, professional_id
     )
     return [WorkingHourResponse.model_validate(item) for item in rows]
 
@@ -292,14 +319,19 @@ async def create_schedule_block(
 ) -> ScheduleBlockResponse:
     if not authorize(user, Action.SCHEDULE_BLOCKS_WRITE_ANY):
         _enforce_professional_own_scope(user, professional_id)
+    clinic_id = _clinic_id(user)
     request_id = getattr(request.state, "request_id", None)
     block = await ProfessionalService(session).create_block(
-        clinic_id=_clinic_id(user),
+        clinic_id=clinic_id,
         actor_user_id=user.user_id,
         professional_id=professional_id,
         payload=payload,
         ip=client_ip,
         request_id=str(request_id) if request_id is not None else None,
+    )
+    await session.commit()
+    await AvailabilityCache(_redis_from_request(request)).bump_professional(
+        clinic_id, professional_id
     )
     return ScheduleBlockResponse.model_validate(block)
 
@@ -322,12 +354,17 @@ async def delete_schedule_block(
 ) -> None:
     if not authorize(user, Action.SCHEDULE_BLOCKS_WRITE_ANY):
         _enforce_professional_own_scope(user, professional_id)
+    clinic_id = _clinic_id(user)
     request_id = getattr(request.state, "request_id", None)
     await ProfessionalService(session).delete_block(
-        clinic_id=_clinic_id(user),
+        clinic_id=clinic_id,
         actor_user_id=user.user_id,
         professional_id=professional_id,
         block_id=block_id,
         ip=client_ip,
         request_id=str(request_id) if request_id is not None else None,
+    )
+    await session.commit()
+    await AvailabilityCache(_redis_from_request(request)).bump_professional(
+        clinic_id, professional_id
     )
