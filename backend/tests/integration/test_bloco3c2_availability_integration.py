@@ -9,6 +9,9 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from redis.exceptions import ConnectionError as RedisConnectionError
 
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
+
 from app.config.settings import get_settings
 from app.core.clock import FixedClock
 from app.core.security import hash_password
@@ -844,3 +847,136 @@ async def test_availability_redis_cache_version_bump_corrupt_fallback_and_rls() 
             assert r_unauth.status_code == 401
     finally:
         await dispose_engines()
+
+
+async def test_availability_appointments_query_uses_index_plan() -> None:
+    """Verify PostgreSQL uses an index scan (never Seq Scan) for 31-day availability query."""
+    migration_url = os.environ["MIGRATION_DATABASE_URL"]
+    engine = create_async_engine(migration_url)
+    try:
+        async with engine.connect() as conn, conn.begin():
+            plan_id = uuid.uuid4()
+            cid = uuid.uuid4()
+            p_target = uuid.uuid4()
+            other_profs = [uuid.uuid4() for _ in range(9)]
+            sid = uuid.uuid4()
+            pat_id = uuid.uuid4()
+
+            await conn.execute(
+                text("INSERT INTO plans (id, name, price_cents) VALUES (:id, :name, 19900)"),
+                {"id": plan_id, "name": f"plan-exp-{plan_id}"},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO clinics (id, slug, name, plan_id) "
+                    "VALUES (:id, :slug, 'EXPLAIN Clinic', :pid)"
+                ),
+                {"id": cid, "slug": f"exp-{cid.hex[:10]}", "pid": plan_id},
+            )
+            for pid in [p_target, *other_profs]:
+                await conn.execute(
+                    text(
+                        "INSERT INTO professionals (id, clinic_id, display_name) "
+                        "VALUES (:id, :cid, 'Prof')"
+                    ),
+                    {"id": pid, "cid": cid},
+                )
+            await conn.execute(
+                text(
+                    "INSERT INTO services (id, clinic_id, name, duration_minutes, buffer_minutes) "
+                    "VALUES (:id, :cid, 'Svc', 30, 15)"
+                ),
+                {"id": sid, "cid": cid},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO patients (id, clinic_id, full_name, phone_e164) "
+                    "VALUES (:id, :cid, 'Pat', '+5511999990000')"
+                ),
+                {"id": pat_id, "cid": cid},
+            )
+
+            # ~10,000 noise rows across 9 other professionals
+            for pid in other_profs:
+                await conn.execute(
+                    text(
+                        """
+                        INSERT INTO appointments (
+                            clinic_id, patient_id, professional_id, service_id,
+                            starts_at, ends_at, occupied_until, status, source
+                        )
+                        SELECT :cid, :pat, :pid, :sid,
+                               TIMESTAMPTZ '2026-07-01 08:00:00+00' + (g * INTERVAL '2 hours'),
+                               TIMESTAMPTZ '2026-07-01 08:30:00+00' + (g * INTERVAL '2 hours'),
+                               TIMESTAMPTZ '2026-07-01 08:45:00+00' + (g * INTERVAL '2 hours'),
+                               'confirmado', 'staff'
+                        FROM generate_series(0, 1110) g
+                        """
+                    ),
+                    {"cid": cid, "pat": pat_id, "pid": pid, "sid": sid},
+                )
+
+            # 200 appointments for target professional in Jan/2027
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO appointments (
+                        clinic_id, patient_id, professional_id, service_id,
+                        starts_at, ends_at, occupied_until, status, source
+                    )
+                    SELECT :cid, :pat, :pid, :sid,
+                           TIMESTAMPTZ '2027-01-01 08:00:00+00'
+                             + ((g / 10) * INTERVAL '1 day')
+                             + ((g % 10) * INTERVAL '45 minutes'),
+                           TIMESTAMPTZ '2027-01-01 08:30:00+00'
+                             + ((g / 10) * INTERVAL '1 day')
+                             + ((g % 10) * INTERVAL '45 minutes'),
+                           TIMESTAMPTZ '2027-01-01 08:45:00+00'
+                             + ((g / 10) * INTERVAL '1 day')
+                             + ((g % 10) * INTERVAL '45 minutes'),
+                           CASE WHEN g % 5 = 0 THEN 'cancelado' ELSE 'confirmado' END,
+                           'staff'
+                    FROM generate_series(0, 199) g
+                    """
+                ),
+                {"cid": cid, "pat": pat_id, "pid": p_target, "sid": sid},
+            )
+            await conn.execute(text("ANALYZE appointments"))
+
+            await conn.execute(text("SET LOCAL ROLE app_user"))
+            await conn.execute(
+                text("SELECT set_config('app.clinic_id', :cid, true)"),
+                {"cid": str(cid)},
+            )
+            plan_json = (
+                await conn.execute(
+                    text(
+                        """
+                        EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+                        SELECT starts_at, occupied_until
+                        FROM appointments
+                        WHERE clinic_id = :cid
+                          AND professional_id = :pid
+                          AND status NOT IN ('cancelado', 'nao_compareceu')
+                          AND occupied_until > :ws
+                          AND starts_at < :we
+                        ORDER BY starts_at ASC
+                        """
+                    ),
+                    {
+                        "cid": cid,
+                        "pid": p_target,
+                        "ws": datetime(2027, 1, 1, 0, 0, tzinfo=UTC),
+                        "we": datetime(2027, 2, 1, 0, 0, tzinfo=UTC),
+                    },
+                )
+            ).scalar_one()
+
+            plan_str = str(plan_json)
+            assert "Seq Scan" not in plan_str
+            assert "Index" in plan_str
+            root_plan = plan_json[0]["Plan"]
+            assert root_plan["Actual Rows"] == 160
+            await conn.rollback()
+    finally:
+        await engine.dispose()
