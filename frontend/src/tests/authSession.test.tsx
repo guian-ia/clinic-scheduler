@@ -416,4 +416,143 @@ describe("AuthProvider, AuthGuard e LoginView", () => {
       expect.any(Function),
     );
   });
+
+  it("recupera de 401 refresh_in_progress sem Web Locks sem disparar logout", async () => {
+    vi.stubGlobal("navigator", {
+      ...navigator,
+      locks: undefined,
+    });
+
+    let refreshAttempts = 0;
+    const postedMessages: unknown[] = [];
+    const originalPost = MockBroadcastChannel.prototype.postMessage;
+    vi.spyOn(MockBroadcastChannel.prototype, "postMessage").mockImplementation(function (
+      this: MockBroadcastChannel,
+      data: unknown,
+    ) {
+      postedMessages.push(data);
+      originalPost.call(this, data);
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const target = String(url);
+      if (target.endsWith("/api/v1/auth/refresh")) {
+        refreshAttempts += 1;
+        if (refreshAttempts === 1) {
+          return makeJsonResponse(401, {
+            status: 401,
+            code: "refresh_in_progress",
+            detail: "Rotação de token em andamento. Tente novamente.",
+          });
+        }
+        return makeJsonResponse(200, {
+          access_token: "recovered-after-grace",
+          token_type: "bearer",
+          expires_in: 900,
+        });
+      }
+      if (target.endsWith("/api/v1/auth/me")) {
+        return makeJsonResponse(200, SAMPLE_ME);
+      }
+      return makeJsonResponse(200, {});
+    });
+
+    render(
+      <AuthProvider>
+        <SessionProbe />
+      </AuthProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("auth-status")).toHaveTextContent("authenticated");
+    });
+
+    expect(refreshAttempts).toBe(2);
+    expect(
+      postedMessages.some((msg) => (msg as { type?: string }).type === "SESSION_EXPIRED"),
+    ).toBe(false);
+  });
+
+  it("respeita limite máximo de retentativas em refresh_in_progress sem loop nem SESSION_EXPIRED", async () => {
+    vi.stubGlobal("navigator", {
+      ...navigator,
+      locks: undefined,
+    });
+
+    let refreshAttempts = 0;
+    const postedMessages: unknown[] = [];
+    const originalPost = MockBroadcastChannel.prototype.postMessage;
+    vi.spyOn(MockBroadcastChannel.prototype, "postMessage").mockImplementation(function (
+      this: MockBroadcastChannel,
+      data: unknown,
+    ) {
+      postedMessages.push(data);
+      originalPost.call(this, data);
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const target = String(url);
+      if (target.endsWith("/api/v1/auth/refresh")) {
+        refreshAttempts += 1;
+        return makeJsonResponse(401, {
+          status: 401,
+          code: "refresh_in_progress",
+          detail: "Rotação de token em andamento. Tente novamente.",
+        });
+      }
+      return makeJsonResponse(200, {});
+    });
+
+    render(
+      <AuthProvider>
+        <SessionProbe />
+      </AuthProvider>,
+    );
+
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("auth-status")).toHaveTextContent("error");
+      },
+      { timeout: 4000 },
+    );
+
+    // 1 tentativa inicial + 3 retentativas limitadas = 4 chamadas no máximo
+    expect(refreshAttempts).toBe(4);
+    expect(
+      postedMessages.some((msg) => (msg as { type?: string }).type === "SESSION_EXPIRED"),
+    ).toBe(false);
+  });
+
+  it("encerra sessão imediatamente sem retentativas quando refresh está realmente expirado", async () => {
+    vi.stubGlobal("navigator", {
+      ...navigator,
+      locks: undefined,
+    });
+
+    let refreshAttempts = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const target = String(url);
+      if (target.endsWith("/api/v1/auth/refresh")) {
+        refreshAttempts += 1;
+        return makeJsonResponse(401, {
+          status: 401,
+          code: "http_401",
+          detail: "Refresh token inválido ou expirado.",
+        });
+      }
+      return makeJsonResponse(200, {});
+    });
+
+    render(
+      <AuthProvider>
+        <SessionProbe />
+      </AuthProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("auth-status")).toHaveTextContent("unauthenticated");
+    });
+
+    expect(refreshAttempts).toBe(1);
+  });
 });

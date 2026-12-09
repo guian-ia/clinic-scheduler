@@ -217,16 +217,7 @@ export class SessionController {
       });
 
       try {
-        const tokenResponse = await unauthenticatedClient.request<AccessTokenResponse>(
-          "/api/v1/auth/refresh",
-          {
-            method: "POST",
-            requiresAuth: false,
-            includeCredentials: true,
-            csrfHeader: true,
-            retryOnUnauthorized: false,
-          },
-        );
+        const tokenResponse = await this.executeRefreshRequest(unauthenticatedClient);
         this.accessToken = tokenResponse.access_token;
 
         if (options.updateStatus && this.snapshot.status === "refreshing") {
@@ -252,6 +243,48 @@ export class SessionController {
 
     this.refreshPromise = promise;
     return promise;
+  }
+
+  private async executeRefreshRequest(
+    unauthenticatedClient: ApiClient,
+  ): Promise<AccessTokenResponse> {
+    const maxGraceRetries = 3;
+    for (let attempt = 0; attempt <= maxGraceRetries; attempt += 1) {
+      try {
+        return await unauthenticatedClient.request<AccessTokenResponse>(
+          "/api/v1/auth/refresh",
+          {
+            method: "POST",
+            requiresAuth: false,
+            includeCredentials: true,
+            csrfHeader: true,
+            retryOnUnauthorized: false,
+          },
+        );
+      } catch (error) {
+        const isGraceConflict =
+          error instanceof ApiError &&
+          error.status === 401 &&
+          error.code === "refresh_in_progress";
+        if (!isGraceConflict) {
+          throw error;
+        }
+        if (attempt === maxGraceRetries) {
+          throw new ApiError({
+            status: 503,
+            code: "refresh_in_progress",
+            detail: "Renovação de sessão em andamento. Tente novamente em instantes.",
+            requestId: error.requestId,
+          });
+        }
+        await new Promise((resolve) => setTimeout(resolve, 200 * 2 ** attempt));
+      }
+    }
+    throw new ApiError({
+      status: 503,
+      code: "refresh_in_progress",
+      detail: "Renovação de sessão em andamento. Tente novamente em instantes.",
+    });
   }
 
   private clearSession(nextStatus: "unauthenticated" | "error", notice: string | null = null): void {
