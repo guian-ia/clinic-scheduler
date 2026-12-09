@@ -202,5 +202,27 @@ Aplicando `@threat-modeling-expert` e `@secrets-management` sobre o DDL e infrae
   - O valor inicial usa `time.time_ns()` (nunca `0` fixo): se um contador sofrer eviction ou remoção enquanto chaves antigas (`v{old}:cv{old}`) ainda estiverem no Redis, a reinicialização gera um número estritamente inédito em nanossegundos, impedindo reuso acidental de dados obsoletos.
   - Configurado `--maxmemory-policy volatile-lru` nos serviços `redis` e `redis-test` (`docker-compose.yml` e `docker-compose.override.yml`), garantindo que sob pressão de memória apenas chaves com TTL (slots de 30 s e rate limit) sejam candidatas a eviction, preservando os contadores sem TTL.
 
+---
+
+## ADR-022 — Fusos Brasileiros como Caso Real e Fusos Sintéticos para DST (Bloco 3C.2.3)
+
+- **Contexto:** O Brasil não adota horário de verão desde o Decreto 9.772/2019, mas o motor de disponibilidade precisa permanecer preparado para eventual retorno por novo decreto.
+- **Decisão:**
+  - Os fusos brasileiros (`America/Sao_Paulo` como padrão de `clinics.timezone`, `America/Manaus`, `America/Rio_Branco` e `America/Noronha`) constituem o **caso de uso real** do sistema, validados em `ClinicUpdateRequest` contra `zoneinfo.available_timezones()` e garantidos sem deslocamento de slots em 2027 (offset constante o ano todo, independentemente do fuso do cliente).
+  - Fusos externos com DST ativo em 2027 (`America/New_York`, `America/Santiago`, `Australia/Sydney`, `Australia/Lord_Howe`) e as transições históricas brasileiras de 2018/2019 (`America/Sao_Paulo`) existem exclusivamente como suíte sintética/histórica para validar o comportamento do motor caso o Brasil volte a adotar DST.
+
+---
+
+## ADR-023 — Medição de `EXPLAIN` com Histórico Longo de 3 Anos (Bloco 3C.2.3)
+
+- **Contexto:** Medido em `db-test` (`19.851` agendamentos totais, sendo `14.800` no profissional-alvo: `14.400` distribuídos em 36 meses anteriores + `400` em jun/2027, como `app_user` com RLS e `ANALYZE`) o plano da query atual de `AvailabilityRepository.list_active_appointment_intervals` (sem limite inferior em `starts_at`).
+- **Medição observada (sem alteração de query/índice):**
+  - `1d` (`rows=11`): `Seq Scan on appointments`, `Rows Removed by Filter: 19840`, `Buffers: shared hit=485`, `Execution Time: 3.647 ms`.
+  - `7d` (`rows=73`): `Seq Scan on appointments`, `Rows Removed by Filter: 19778`, `Buffers: shared hit=485`, `Execution Time: 3.202 ms`.
+  - `31d` (`rows=312`): `Seq Scan on appointments`, `Rows Removed by Filter: 19539`, `Buffers: shared hit=485`, `Execution Time: 3.246 ms`.
+- **Decisão (opções para aprovação):** Query e índices mantidos inalterados no 3C.2.3. Como há degradação clara para `Seq Scan` quando o histórico do profissional cresce (por ausência de limite inferior em `starts_at`), ficam registradas duas opções para decisão antes de alterar código/migration:
+  1. **Limite inferior em `starts_at` na query:** adicionar `Appointment.starts_at >= window_start_utc - timedelta(days=1)` (margem segura maior que a duração+buffer máximos de qualquer serviço) permitindo *range scan* estrito em `(professional_id, starts_at)`.
+  2. **Índice parcial com `occupied_until`:** criar índice parcial `(clinic_id, professional_id, occupied_until)` `WHERE status NOT IN ('cancelado', 'nao_compareceu')` ou índice GiST em `(professional_id, tstzrange(starts_at, occupied_until, '[)'))`.
+
 
 
