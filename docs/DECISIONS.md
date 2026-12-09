@@ -165,6 +165,7 @@ Aplicando `@threat-modeling-expert` e `@secrets-management` sobre o DDL e infrae
 
 - **Contexto:** Transições de horário de verão (ex.: `America/New_York` em `2027-03-14` e `2027-11-07`) produzem horários locais inexistentes (gap) ou duplicados (ambiguous `fold=0`/`fold=1`).
 - **Decisão:** Na conversão de janelas de expediente em `AvailabilityService`, o início da janela ambígua usa `fold=0` (primeira ocorrência), o término da janela ambígua usa `fold=1` (segunda ocorrência, garantindo cobertura completa do expediente sem perda de horas) e horários inexistentes usam `nonexistent_policy="shift_forward"`, mantendo a ordenação monotônica em UTC e sem duplicatas.
+  - **Adendo (Bloco 3C.2.2 — Ancoragem sob `shift_forward` e saltos de 30 min):** Quando `original_window_start` cai em um horário local inexistente (gap de spring-forward), `local_wall_time_to_utc(..., nonexistent_policy="shift_forward")` desloca o instante inicial para o instante real equivalente após o salto (ex.: `+60 min` em `America/New_York`, `America/Santiago`, `Australia/Sydney`; `+30 min` em `Australia/Lord_Howe`). A grade fixa `original_window_start + k * slot_step_minutes` passa a ser ancorada nesse instante UTC deslocado, garantindo zero duplicatas, zero sobreposição e aceitação idêntica por `validate_booking_interval` na criação do agendamento. No sentido inverso (criação direta pelo staff com horário local inexistente), `nonexistent_policy="raise"` rejeita o horário inexistente.
 
 ---
 
@@ -179,6 +180,27 @@ Aplicando `@threat-modeling-expert` e `@secrets-management` sobre o DDL e infrae
 
 - **Contexto:** Agendamentos podem opcionalmente ocupar uma sala (`room_id`), cuja restrição de exclusividade é garantida no PostgreSQL (`EXCLUDE USING gist`).
 - **Decisão:** O endpoint `GET /api/v1/availability` continua calculando disponibilidade por `(professional_id, service_id)` sem exigir `room_id`, mantendo o contrato do §7.4. A validação e exclusividade de sala permanecem na etapa de agendamento (`BookingService`, Bloco 3C.3) e na constraint `EXCLUDE` do PostgreSQL.
+
+---
+
+## ADR-020 — Avaliação de Índice Composto Parcial em `appointments` (Bloco 3C.2.2)
+
+- **Contexto:** Avaliado em `db-test` (`10.415` agendamentos distribuídos entre 20 profissionais, com `400` agendamentos no profissional-alvo em jan/2027 e mix de status, executando como `app_user` com RLS e `ANALYZE`) se o índice candidato `(clinic_id, professional_id, starts_at) INCLUDE (occupied_until) WHERE status NOT IN ('cancelado', 'nao_compareceu')` traria ganho frente aos índices existentes.
+- **Medição (Baseline vs Candidato):**
+  - **1 dia (`rows=11`):** Baseline (`ix_appointments_professional_starts`) = `7` buffers (`0.118 ms`) vs Candidato = `7` buffers (`0.147 ms`).
+  - **7 dias (`rows=73`):** Baseline = `10` buffers (`0.201 ms`) vs Candidato = `10` buffers (`0.203 ms`).
+  - **31 dias (`rows=320`):** Baseline = `15` buffers (`0.328 ms`) vs Candidato = `16` buffers (`0.285 ms`).
+- **Decisão:** **Não criar** o índice candidato nesta etapa. O índice existente `ix_appointments_professional_starts` já atende a consulta com `Bitmap Index Scan`, zero `Seq Scan` e consumo idêntico de buffers (~7–15 blocos), enquanto `appointments` já possui 6 índices B-tree e 2 constraints GiST (`EXCLUDE`). Um 9º índice aumentaria o custo de escrita em `INSERT`/`UPDATE` sem redução de I/O. Mantido teste automatizado de regressão de plano (`EXPLAIN`) garantindo ausência de `Seq Scan`.
+
+---
+
+## ADR-021 — Inicialização Atômica de Contadores de Versão Redis e `volatile-lru` (Bloco 3C.2.2)
+
+- **Contexto:** Contadores `avail:ver:clinic:{cid}` e `avail:ver:prof:{cid}:{pid}` ausentes após `FLUSHALL` ou eviction disparavam bypass na leitura e precisam ser inicializados com segurança sem colidir com chaves de cache ainda existentes no Redis.
+- **Decisão:**
+  - Na escrita após MISS (`AvailabilityCache._ensure_versions_for_write`), os contadores são inicializados atomicamente via `SET key <seed> NX` seguido de `GET`, eliminando condições de corrida entre requisições concorrentes.
+  - O valor inicial usa `time.time_ns()` (nunca `0` fixo): se um contador sofrer eviction ou remoção enquanto chaves antigas (`v{old}:cv{old}`) ainda estiverem no Redis, a reinicialização gera um número estritamente inédito em nanossegundos, impedindo reuso acidental de dados obsoletos.
+  - Configurado `--maxmemory-policy volatile-lru` nos serviços `redis` e `redis-test` (`docker-compose.yml` e `docker-compose.override.yml`), garantindo que sob pressão de memória apenas chaves com TTL (slots de 30 s e rate limit) sejam candidatas a eviction, preservando os contadores sem TTL.
 
 
 

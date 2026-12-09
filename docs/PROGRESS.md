@@ -102,3 +102,13 @@ Este arquivo registra a execução fase a fase de acordo com `docs/SPEC.md` §14
   - `pip-audit`: `No known vulnerabilities found`
   - `pytest -v --cov=app --cov-report=term-missing` (`RUN_INTEGRATION_TESTS=1`, `COVERAGE_CORE=sysmon`): **152 passed, 0 failed, 0 skipped**, cobertura geral **87%**, `app/services/availability.py` **92%**, `app/services/scheduling_rules.py` **96%**, `app/repositories/availability.py` **100%**.
   - **Validações ao vivo:** script DST (`America/Sao_Paulo`, `America/Manaus`, `America/New_York` em `2027-03-14` e `2027-11-07`), `EXPLAIN (ANALYZE, BUFFERS)` em `db-test` como `app_user` com `10.021` agendamentos em transação com `ROLLBACK` (`appointments_31d`: `1.014 ms`), e contagem SQLAlchemy O(1) para 1, 7 e 31 dias (`availability_sql=7` em MISS, `4` em HIT).
+
+---
+
+## Fase 3 — Backend: Bloco 3C.2.2 (Correções de Validação: DST, EXPLAIN Representativo, Redis)
+
+- **Status:** Concluído na branch `phase-3c/3c2-availability-service` (aguardando autorização para o Bloco 3C.3).
+- **Entregáveis:**
+  - **Item 1 (DST dinâmico):** testes parametrizados em `backend/tests/unit/test_bloco3c21_scheduling_rules_and_dst.py` derivando transições de 2027 diretamente de `zoneinfo` para `America/New_York`, `America/Santiago`, `Australia/Sydney` e `Australia/Lord_Howe` (salto de 30 min), exercitando `nonexistent_policy="shift_forward"` em horários inexistentes, `fold=0`/`fold=1` em horários ambíguos e coerência com `validate_booking_interval`. Documentado adendo ao `ADR-017`.
+  - **Item 2 (EXPLAIN representativo):** comparação em `db-test` com `10.415` agendamentos (`400` no profissional-alvo em jan/2027) para 1, 7 e 31 dias (`ADR-020`), confirmando que `ix_appointments_professional_starts` já atende com `Bitmap Index Scan` (7–15 buffers) e adicionando teste de regressão de plano (`test_availability_appointments_query_uses_index_plan`).
+  - **Item 3 (Contadores Redis):** inicialização atômica `SET NX` + `GET` com `time.time_ns()`, `--maxmemory-policy volatile-lru` em `docker-compose.yml` e `docker-compose.override.yml`, `ADR-021` e testes integrados de `FLUSHALL`, eviction com chave obsoleta e concorrência (`test_availability_redis_version_init_flush_eviction_and_concurrency`).
