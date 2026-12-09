@@ -84,3 +84,21 @@ Este arquivo registra a execução fase a fase de acordo com `docs/SPEC.md` §14
   - `backend/app/core/appointments.py`: `AppointmentStatus`, `PaymentType`, `AppointmentSource`, `ALLOWED_STATUS_TRANSITIONS` (§4.8), `validate_status_transition`, `authorize_status_transition` (`*_OWN` + `belongs_to_professional`), `should_enqueue_status_change_outbox`, regras temporais com `Clock` injetável (`ensure_not_in_past`, `ensure_min_booking_notice`, `ensure_within_booking_horizon`, `ensure_reschedulable_status`) e helpers de fuso/DST (`zoneinfo`, horários ambíguos e inexistentes).
   - `backend/app/schemas/appointments.py`: schemas Pydantic v2 para disponibilidade, criação, reagendamento, cancelamento com motivo obrigatório, atualização de status, histórico e resposta detalhada de agendamento.
   - `backend/tests/unit/test_bloco3c1_state_machine_and_schemas.py`: testes unitários cobrindo transições válidas/inválidas, RBAC/escopo, política Outbox, `Clock`, DST ambíguo/inexistente e schemas.
+
+---
+
+## Fase 3 — Backend: Bloco 3C.2 + 3C.2.1 (Motor de Disponibilidade, Cache Versionado e Hardening)
+
+- **Status:** Concluído e validado na branch `phase-3c/3c2-availability-service` (aguardando autorização para iniciar o Bloco 3C.3).
+- **Entregáveis:**
+  - `backend/app/services/scheduling_rules.py`: módulo puro compartilhado (`intervals_overlap`, `validate_booking_interval`, `generate_grid_slots_for_window`) com intervalos semiabertos `[start, end)`, grade fixa ancorada no início original da janela de expediente e suporte a `mode="normal" | "walk_in"`.
+  - `backend/app/repositories/availability.py`: consultas tenant-scoped (RLS) para clínica, profissional ativo, serviço ativo, vínculo `professional_services`, `working_hours`, `schedule_blocks` e intervalos `[starts_at, occupied_until)` de agendamentos ativos (liberando `cancelado` e `nao_compareceu`, sem PII de pacientes).
+  - `backend/app/services/availability.py`: `AvailabilityService` e `AvailabilityCache` com cálculo em UTC a partir do fuso da clínica (`zoneinfo`), política explícita de DST (`fold=0` no início, `fold=1` no término, `shift_forward` para horários inexistentes), cache Redis versionado `avail:{clinic}:{prof}:v{pv}:cv{cv}:{service}:{day}` (TTL 30 s, contadores `INCR` sem TTL, bypass seguro quando ausentes) e degradação graciosa para PostgreSQL em falhas de Redis ou JSON corrompido.
+  - `backend/app/api/v1/availability.py`, `clinic.py`, `catalog.py`, `professionals.py`: endpoint `GET /api/v1/availability` com `Action.CATALOG_READ` e restrição `belongs_to_professional` para `Role.PROFESSIONAL` (`403` ao consultar colega), além de `bump_clinic` e `bump_professional` pós-commit nas mutações relevantes.
+  - `backend/tests/unit/test_bloco3c21_scheduling_rules_and_dst.py`, `backend/tests/unit/test_bloco3c2_availability.py` e `backend/tests/integration/test_bloco3c2_availability_integration.py`.
+- **Resultados de Verificação (Bloco 3C.2.1 em `api-dev`):**
+  - `ruff check .`: `All checks passed!`
+  - `mypy --strict app`: `Success: no issues found in 77 source files`
+  - `pip-audit`: `No known vulnerabilities found`
+  - `pytest -v --cov=app --cov-report=term-missing` (`RUN_INTEGRATION_TESTS=1`, `COVERAGE_CORE=sysmon`): **152 passed, 0 failed, 0 skipped**, cobertura geral **87%**, `app/services/availability.py` **92%**, `app/services/scheduling_rules.py` **96%**, `app/repositories/availability.py` **100%**.
+  - **Validações ao vivo:** script DST (`America/Sao_Paulo`, `America/Manaus`, `America/New_York` em `2027-03-14` e `2027-11-07`), `EXPLAIN (ANALYZE, BUFFERS)` em `db-test` como `app_user` com `10.021` agendamentos em transação com `ROLLBACK` (`appointments_31d`: `1.014 ms`), e contagem SQLAlchemy O(1) para 1, 7 e 31 dias (`availability_sql=7` em MISS, `4` em HIT).

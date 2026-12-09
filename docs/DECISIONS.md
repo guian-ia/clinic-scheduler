@@ -138,5 +138,47 @@ Aplicando `@threat-modeling-expert` e `@secrets-management` sobre o DDL e infrae
   - **F-06 (Sessão por request):** Mantido o desenho atual no Bloco 3A.1 para preservar compatibilidade total com `dependency_overrides` e isolamento entre `app_platform` (`super_admin`) e `app_user` (`RLS`). Nos blocos 3B+, caso o perfil de latência justifique, a unificação deverá usar cache request-scoped (ex.: `request.state` ou dependência compartilhada de sessão `app_user` já com `SET LOCAL app.current_clinic_id`) sem misturar sessões `app_platform` e `app_user`.
   - **F-05 (Cobertura Python 3.12):** Investigação confirmou que o valor de ~46% ocorria pelo tracer padrão (`ctrace`) do `coverage.py` em corrotinas `async` no Python 3.12. Executando com `COVERAGE_CORE=sysmon`, `app/services/auth.py` alcançou **97%** de cobertura real (apenas 3 linhas não exercitadas: reset de lockout expirado e ramo de token expirado).
 
+---
+
+## ADR-014 — Escopo RBAC por Profissional em `GET /api/v1/availability` (Bloco 3C.2.1)
+
+- **Contexto:** A auditoria do Bloco 3C.2 apontou que um usuário com `Role.PROFESSIONAL` e permissão `Action.CATALOG_READ` conseguia consultar a disponibilidade de outro profissional da mesma clínica, expondo indiretamente a agenda/ocupação de colegas.
+- **Decisão:** Em `backend/app/api/v1/availability.py`, além de `require_clinic_permission(Action.CATALOG_READ)`, quando `user.role == Role.PROFESSIONAL` é obrigatório validar `belongs_to_professional(user, professional_id)`, retornando HTTP `403` caso contrário. `clinic_admin` e `receptionist` autorizados continuam podendo consultar qualquer profissional da clínica.
+
+---
+
+## ADR-015 — Grade Fixa de Slots Ancorada no Expediente Original (Bloco 3C.2.1)
+
+- **Contexto:** A versão inicial reiniciava o cursor de geração de slots a partir do fim de bloqueios ou agendamentos (`win_start`), deslocando a grade quando um bloqueio terminava fora de um múltiplo de `slot_step_minutes`.
+- **Decisão:** Candidatos de horário passam a ser gerados estritamente como `original_window_start + k * slot_step_minutes` (`k >= 0`) em `generate_grid_slots_for_window` (`backend/app/services/scheduling_rules.py`). O término de bloqueios ou agendamentos nunca desloca a grade.
+
+---
+
+## ADR-016 — Fonte Única de Regras Temporais e Intervalos Semiabertos `[start, end)` (Bloco 3C.2.1)
+
+- **Contexto:** Para evitar divergência entre o cálculo de disponibilidade (`AvailabilityService`, 3C.2) e a validação transacional de criação/reagendamento (`BookingService`, 3C.3), as regras de domínio precisam existir em um único módulo puro.
+- **Decisão:** Criado `backend/app/services/scheduling_rules.py` contendo `intervals_overlap`, `validate_booking_interval` e `generate_grid_slots_for_window`, utilizando intervalos semiabertos `[start, end)` (adjacência permitida, alinhada ao operador `tstzrange('[)')` do PostgreSQL) e diferenciando explicitamente `mode="normal"` (alinhado à grade + `duration + buffer` dentro do expediente) de `mode="walk_in"` (alinhamento dispensado e buffer não restringe o fim do expediente, mas conflitos com bloqueios/agendamentos continuam verificados).
+
+---
+
+## ADR-017 — Política Explícita de Horário de Verão (DST) (Bloco 3C.2.1)
+
+- **Contexto:** Transições de horário de verão (ex.: `America/New_York` em `2027-03-14` e `2027-11-07`) produzem horários locais inexistentes (gap) ou duplicados (ambiguous `fold=0`/`fold=1`).
+- **Decisão:** Na conversão de janelas de expediente em `AvailabilityService`, o início da janela ambígua usa `fold=0` (primeira ocorrência), o término da janela ambígua usa `fold=1` (segunda ocorrência, garantindo cobertura completa do expediente sem perda de horas) e horários inexistentes usam `nonexistent_policy="shift_forward"`, mantendo a ordenação monotônica em UTC e sem duplicatas.
+
+---
+
+## ADR-018 — Cache Versionado no Redis para Disponibilidade (`v{pv}:cv{cv}`) (Bloco 3C.2.1)
+
+- **Contexto:** A invalidação por `scan_iter`/`delete` era custosa e não cobria mutações de configuração da clínica (`timezone`, `slot_step_minutes`, `min_booking_notice_minutes`, `booking_horizon_days`) ou catálogo de serviços.
+- **Decisão:** Adotadas chaves versionadas `avail:{clinic_id}:{professional_id}:v{pv}:cv{cv}:{service_id}:{YYYY-MM-DD}` com TTL de 30 s, indexadas pelos contadores `avail:ver:prof:{clinic_id}:{professional_id}` e `avail:ver:clinic:{clinic_id}` (sem TTL, incrementados via `INCR` **pós-commit** nas rotas de clínica, catálogo e profissionais). Se qualquer contador estiver ausente no Redis (ex.: restart/eviction), a leitura faz bypass seguro para o PostgreSQL em vez de ler/escrever versões potencialmente defasadas. O cache é usado exclusivamente na leitura (`GET /availability`), nunca para decidir conflito em escrita.
+
+---
+
+## ADR-019 — Semântica de Sala no Motor de Disponibilidade (Bloco 3C.2.1)
+
+- **Contexto:** Agendamentos podem opcionalmente ocupar uma sala (`room_id`), cuja restrição de exclusividade é garantida no PostgreSQL (`EXCLUDE USING gist`).
+- **Decisão:** O endpoint `GET /api/v1/availability` continua calculando disponibilidade por `(professional_id, service_id)` sem exigir `room_id`, mantendo o contrato do §7.4. A validação e exclusividade de sala permanecem na etapa de agendamento (`BookingService`, Bloco 3C.3) e na constraint `EXCLUDE` do PostgreSQL.
+
 
 
