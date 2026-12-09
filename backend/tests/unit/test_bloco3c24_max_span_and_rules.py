@@ -13,7 +13,7 @@ from app.services.scheduling_rules import (
 
 def test_validate_appointment_span_invariant() -> None:
     base = datetime(2027, 6, 10, 8, 0, tzinfo=UTC)
-    assert MAX_APPOINTMENT_SPAN == timedelta(hours=24)
+    assert timedelta(hours=24) == MAX_APPOINTMENT_SPAN
 
     # Strictly under 24h -> ok
     validate_appointment_span(base, base + timedelta(minutes=45))

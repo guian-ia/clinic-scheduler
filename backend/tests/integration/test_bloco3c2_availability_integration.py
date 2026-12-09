@@ -958,6 +958,7 @@ async def test_availability_appointments_query_uses_index_plan() -> None:
                         WHERE clinic_id = :cid
                           AND professional_id = :pid
                           AND status NOT IN ('cancelado', 'nao_compareceu')
+                          AND starts_at > :lb
                           AND occupied_until > :ws
                           AND starts_at < :we
                         ORDER BY starts_at ASC
@@ -966,6 +967,7 @@ async def test_availability_appointments_query_uses_index_plan() -> None:
                     {
                         "cid": cid,
                         "pid": p_target,
+                        "lb": datetime(2026, 12, 31, 0, 0, tzinfo=UTC),
                         "ws": datetime(2027, 1, 1, 0, 0, tzinfo=UTC),
                         "we": datetime(2027, 2, 1, 0, 0, tzinfo=UTC),
                     },
