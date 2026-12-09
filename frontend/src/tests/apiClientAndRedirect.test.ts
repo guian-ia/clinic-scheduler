@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ApiClient, ApiError } from "@/lib/apiClient";
 import { sanitizeRedirectPath } from "@/lib/authRedirect";
+import { buildApiUrl } from "@/lib/env";
+import backendRoutes from "@/tests/fixtures/backend-routes.json";
 
 function makeJsonResponse(
   status: number,
@@ -236,5 +238,97 @@ describe("ApiClient", () => {
       isTimeout: true,
       code: "request_timeout",
     });
+  });
+
+  it("monta URLs exatas de autenticação sem duplicar /api/v1 com ou sem barra final", () => {
+    const authPaths = [
+      "/api/v1/auth/login",
+      "/api/v1/auth/refresh",
+      "/api/v1/auth/logout",
+      "/api/v1/auth/me",
+    ];
+    const originalUrl = process.env.NEXT_PUBLIC_API_URL;
+
+    try {
+      process.env.NEXT_PUBLIC_API_URL = "";
+      expect(authPaths.map((p) => buildApiUrl(p))).toEqual(authPaths);
+
+      for (const base of [
+        "http://localhost:8000",
+        "http://localhost:8000/",
+        "http://localhost:8000/api/v1",
+        "http://localhost:8000/api/v1/",
+      ]) {
+        process.env.NEXT_PUBLIC_API_URL = base;
+        for (const path of authPaths) {
+          expect(buildApiUrl(path)).toBe(`http://localhost:8000${path}`);
+        }
+      }
+    } finally {
+      process.env.NEXT_PUBLIC_API_URL = originalUrl;
+    }
+  });
+
+  it("garante contrato de rotas usadas pelo frontend contra o snapshot do backend", () => {
+    const usedRoutes = [
+      { method: "POST", path: "/api/v1/auth/login" },
+      { method: "POST", path: "/api/v1/auth/refresh" },
+      { method: "POST", path: "/api/v1/auth/logout" },
+      { method: "GET", path: "/api/v1/auth/me" },
+    ];
+
+    for (const used of usedRoutes) {
+      expect(backendRoutes.routes).toContainEqual(used);
+    }
+  });
+
+  it("traduz erros HTTP crus em inglês e códigos problem+json para mensagens em pt-BR", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        makeJsonResponse(401, {
+          status: 401,
+          code: "authentication_failed",
+          detail: "Credenciais inválidas.",
+        }),
+      )
+      .mockResolvedValueOnce(makeJsonResponse(404, { detail: "Not Found" }))
+      .mockResolvedValueOnce(makeJsonResponse(422, { detail: "Unprocessable Entity" }))
+      .mockResolvedValueOnce(makeJsonResponse(429, { detail: "Too Many Requests" }))
+      .mockResolvedValueOnce(makeJsonResponse(500, { detail: "Internal Server Error" }))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"));
+
+    const client = new ApiClient({
+      getAccessToken: () => "valid-token",
+      onRefreshSession: async () => null,
+    });
+
+    await expect(
+      client.request("/api/v1/auth/login", { requiresAuth: false, retryOnUnauthorized: false }),
+    ).rejects.toMatchObject({
+      status: 401,
+      detail: "E-mail ou senha inválidos.",
+    });
+    await expect(client.request("/api/v1/clinic")).rejects.toMatchObject({
+      status: 404,
+      detail: "Recurso não encontrado.",
+    });
+    await expect(client.request("/api/v1/clinic")).rejects.toMatchObject({
+      status: 422,
+      detail: "Verifique os dados informados.",
+    });
+    await expect(client.request("/api/v1/clinic")).rejects.toMatchObject({
+      status: 429,
+      detail: "Muitas tentativas. Aguarde alguns minutos.",
+    });
+    await expect(client.request("/api/v1/clinic")).rejects.toMatchObject({
+      status: 500,
+      detail: "Não foi possível conectar ao servidor. Tente novamente.",
+    });
+    await expect(client.request("/api/v1/clinic")).rejects.toMatchObject({
+      status: 503,
+      detail: "Não foi possível conectar ao servidor. Tente novamente.",
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(6);
   });
 });

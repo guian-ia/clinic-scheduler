@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AuthGuard } from "@/components/auth/AuthGuard";
+import { AppShell } from "@/components/layout/AppShell";
 import { AuthProvider, useAuth } from "@/context/AuthContext";
 import { LoginView } from "@/features/auth/LoginView";
 
@@ -230,7 +231,9 @@ describe("AuthProvider, AuthGuard e LoginView", () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByText("Serviço temporariamente indisponível.")).toBeInTheDocument();
+      expect(
+        screen.getByText("Não foi possível conectar ao servidor. Tente novamente."),
+      ).toBeInTheDocument();
     });
     expect(mockReplace).not.toHaveBeenCalled();
 
@@ -554,5 +557,85 @@ describe("AuthProvider, AuthGuard e LoginView", () => {
     });
 
     expect(refreshAttempts).toBe(1);
+  });
+
+  it("exibe tela dedicada em pt-BR para super_admin sem clínica e permite Sair sem logout automático", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const target = String(url);
+      if (target.endsWith("/api/v1/auth/refresh")) {
+        return makeJsonResponse(200, {
+          access_token: "super-admin-token",
+          token_type: "bearer",
+          expires_in: 900,
+        });
+      }
+      if (target.endsWith("/api/v1/auth/me")) {
+        return makeJsonResponse(200, {
+          ...SAMPLE_ME,
+          role: "super_admin",
+          clinic_id: null,
+          clinic_status: null,
+        });
+      }
+      if (target.endsWith("/api/v1/auth/logout")) {
+        return new Response(null, { status: 204 });
+      }
+      return makeJsonResponse(404, { detail: "Not Found" });
+    });
+
+    render(
+      <AuthProvider>
+        <AppShell>
+          <div>Painel Clínico Restrito</div>
+        </AppShell>
+      </AuthProvider>,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "Esta conta é da plataforma e não pertence a uma clínica. As telas da clínica não estão disponíveis para este usuário.",
+        ),
+      ).toBeInTheDocument();
+    });
+
+    expect(screen.queryByText("Painel Clínico Restrito")).not.toBeInTheDocument();
+    expect(
+      fetchSpy.mock.calls.some(([url]) => String(url).endsWith("/api/v1/auth/logout")),
+    ).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Sair" }));
+
+    await waitFor(() => {
+      expect(
+        fetchSpy.mock.calls.some(([url]) => String(url).endsWith("/api/v1/auth/logout")),
+      ).toBe(true);
+    });
+  });
+
+  it("não exibe texto técnico cru 'Not Found' na interface de login em erro 404", async () => {
+    mockPathname = "/login";
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(makeJsonResponse(401, { status: 401, detail: "Sem sessão" }))
+      .mockResolvedValueOnce(makeJsonResponse(404, { detail: "Not Found" }));
+
+    render(
+      <AuthProvider>
+        <LoginView />
+      </AuthProvider>,
+    );
+
+    fireEvent.change(screen.getByLabelText("E-mail"), {
+      target: { value: "admin@saudeplena.dev" },
+    });
+    fireEvent.change(screen.getByLabelText("Senha"), {
+      target: { value: "SenhaForte#2026" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Entrar" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Recurso não encontrado.")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("Not Found")).not.toBeInTheDocument();
   });
 });
