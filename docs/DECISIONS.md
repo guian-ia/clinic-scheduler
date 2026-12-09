@@ -223,6 +223,21 @@ Aplicando `@threat-modeling-expert` e `@secrets-management` sobre o DDL e infrae
 - **Decisão (opções para aprovação):** Query e índices mantidos inalterados no 3C.2.3. Como há degradação clara para `Seq Scan` quando o histórico do profissional cresce (por ausência de limite inferior em `starts_at`), ficam registradas duas opções para decisão antes de alterar código/migration:
   1. **Limite inferior em `starts_at` na query:** adicionar `Appointment.starts_at >= window_start_utc - timedelta(days=1)` (margem segura maior que a duração+buffer máximos de qualquer serviço) permitindo *range scan* estrito em `(professional_id, starts_at)`.
   2. **Índice parcial com `occupied_until`:** criar índice parcial `(clinic_id, professional_id, occupied_until)` `WHERE status NOT IN ('cancelado', 'nao_compareceu')` ou índice GiST em `(professional_id, tstzrange(starts_at, occupied_until, '[)'))`.
+  - **Atualização (Bloco 3C.2.4 — Opção 1 aprovada e mantida):** Implementado o teto global `MAX_APPOINTMENT_SPAN = timedelta(hours=24)` em `scheduling_rules.py` (`validate_appointment_span` + `validate_booking_interval`), `CheckConstraint` `ck_appointments_max_span_24h` (`occupied_until - starts_at <= INTERVAL '24 hours'`, migration `0003_appointment_max_span_check`, `0` linhas inválidas existentes, `upgrade -> downgrade -> upgrade` validado) e limite inferior `Appointment.starts_at > window_start_utc - MAX_APPOINTMENT_SPAN` em `AvailabilityRepository`. Em seed realista (`238.896` agendamentos, `40` profissionais, `3` clínicas, alvo `9.300` = `3.89%`), o plano migrou de `BitmapAnd` (`429` buffers, `3.775–7.222 ms`) para `Index Scan using ix_appointments_professional_starts` (`5–14` buffers, **-96.7% a -98.8% I/O**, `0.115–0.232 ms`, **31x–50x mais rápido**), com equivalência matemática provada por testes automatizados.
+
+---
+
+## ADR-024 — Ciclo de Vida do Pool Redis via `Redis.from_pool` (Bloco 3C.2.4)
+
+- **Contexto:** Após remover `auto_close_connection_pool=True` no 3C.2.3, era necessário comprovar que `await client.aclose()` no `lifespan` efetivamente desconectava o `ConnectionPool` sem gerar warnings.
+- **Decisão:** Migrado `create_redis_client` em `backend/app/database/redis.py` para `aioredis.Redis.from_pool(pool)` (`redis==5.3.1`). Validado via `CLIENT LIST` no `redis-test` dentro do `lifespan(app)` real que `await client.aclose()` encerra as conexões TCP no servidor Redis, é idempotente em chamadas repetidas e emite `0` warnings.
+
+---
+
+## ADR-025 — Diagnóstico da Origem da Base IANA (`zoneinfo` vs `tzdata`) (Bloco 3C.2.4)
+
+- **Contexto:** Verificado dentro de `api-dev` que `zoneinfo.TZPATH` inicia em `/usr/share/zoneinfo` (existente, contendo `America/Sao_Paulo`) com `PYTHONTZPATH=None`, tendo prioridade sobre o pacote Python `tzdata==2026.6` (`IANA_VERSION=2026f`).
+- **Decisão:** Estratégia atual mantida sem alteração automática (conforme regra do 3C.2.4), ficando registradas para decisão do responsável as opções: (a) manter `/usr/share/zoneinfo` do SO como primário com `tzdata` de fallback; (b) definir `PYTHONTZPATH=""` ou apontar `PYTHONTZPATH` para o pacote `tzdata` para reprodutibilidade estrita por `requirements.txt`; ou (c) remover `tzdata` do SO na imagem.
 
 
 

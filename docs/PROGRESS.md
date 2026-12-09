@@ -123,3 +123,14 @@ Este arquivo registra a execução fase a fase de acordo com `docs/SPEC.md` §14
   - **Item 2 (Reserva ponta a ponta em DST):** testes integrados (`GET /api/v1/availability` → `AppointmentCreateRequest` + `validate_booking_interval` + persistência RLS no PostgreSQL) para `America/New_York`, `America/Santiago` e `Australia/Sydney` em dias de transição 2027.
   - **Item 3 (EXPLAIN histórico longo):** medição com `14.800` linhas no profissional-alvo (36 meses + jun/2027) e registro das opções no `ADR-023` sem alteração de query/índice.
   - **Item 4 (Warning `redis-py`):** removido argumento depreciado `auto_close_connection_pool=True` em `backend/app/database/redis.py` (`redis==5.3.1`), zerando os 39 warnings correspondentes.
+
+---
+
+## Fase 3 — Backend: Bloco 3C.2.4 (Fechamentos Pós-3C.2.3)
+
+- **Status:** Concluído na branch `phase-3c/3c2-availability-service` (aguardando autorização para o Bloco 3C.3).
+- **Entregáveis:**
+  - **Item 1 (Ciclo de vida Redis):** `create_redis_client` atualizado para `aioredis.Redis.from_pool(pool)` e validado via `CLIENT LIST` no `lifespan(app)` real (`test_redis_lifespan.py`), fechando conexões no shutdown com `0` warnings (`ADR-024`).
+  - **Item 2 (Origem IANA):** diagnosticado em `api-dev` que `/usr/share/zoneinfo` tem prioridade em `TZPATH` (`PYTHONTZPATH=None`), com `tzdata==2026.6` (`IANA_VERSION=2026f`) como fallback (`ADR-025`).
+  - **Item 3 (Revisão de fuso):** completados testes dinâmicos históricos de `America/Sao_Paulo` (2018/2019 com `FixedClock` e janela cruzando transição), testes de gap (`America/New_York`, `America/Santiago`, `Australia/Sydney`) e prova de independência de `os.environ["TZ"]` para `America/Manaus`.
+  - **Item 4 (Invariante 24 h + limite inferior `starts_at`):** adicionados `MAX_APPOINTMENT_SPAN = timedelta(hours=24)`, `validate_appointment_span`, `ck_appointments_max_span_24h` (`0003_appointment_max_span_check`), limite inferior `starts_at > window_start_utc - MAX_APPOINTMENT_SPAN` em `AvailabilityRepository` e prova de equivalência + `EXPLAIN` realista (`238.896` agendamentos: buffers `429 -> 5..14`, tempo `3.775..7.222 ms -> 0.115..0.232 ms`).
