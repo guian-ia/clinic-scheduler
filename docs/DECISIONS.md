@@ -270,5 +270,25 @@ Aplicando `@threat-modeling-expert` e `@secrets-management` sobre o DDL e infrae
   - **Idempotência e atomicidade:** executa via `platform_sessionmaker` (`app_platform`, `BYPASSRLS`) em transação única com upsert por chaves naturais (`Plan.name`, `Clinic.slug`, `User.email`, `(clinic_id, phone_e164)` em `Patient`, etc.), garantindo contagens estáveis em reexecuções.
   - **Agendamentos:** propositalmente adiados até a conclusão do Bloco 3C.3 para utilizar o `BookingService` oficial.
 
+---
+
+## ADR-029 — Ocultação de Valores de Entrada em Erros de Configuração (`hide_input_in_errors` + `SettingsConfigurationError`)
+
+- **Contexto:** Em falhas de validação de `Settings` (`pydantic.ValidationError`), o Pydantic v2 incluía `input_value={...}` em `str(exc)` e mantém o campo `"input"` em `exc.errors()` com o dicionário bruto do ambiente (incluindo `SEED_PASSWORD`, `JWT_SECRET`, URLs com senha embutida `DATABASE_URL`/`REDIS_URL` e tokens).
+- **Decisão:**
+  - Configurado `hide_input_in_errors=True` em `Settings.model_config` (`backend/app/config/settings.py`), removendo valores de entrada de `str(exc)`, `repr(exc)` e `traceback.format_exception(exc)`.
+  - `exc.errors()` bruto **nunca** deve ser logado ou serializado (por conter `"input"`). `get_settings()` captura `ValidationError` e levanta `SettingsConfigurationError(format_settings_validation_error(exc)) from None` (suprimindo `__context__` e `__cause__`), usando `exc.errors(include_input=False, include_url=False, include_context=False)`.
+  - Entrypoints (`scripts/seed_dev.py`, `scripts/create_super_admin.py` e `alembic/env.py`) tratam `SettingsConfigurationError` e `ValidationError` sem expor valores de entrada.
+  - Registrado em `docs/DEPLOY.md` o requisito de desativar captura de variáveis locais em futuros coletores de erro.
+
+---
+
+## ADR-030 — ACHADO DE SEGURANÇA: Validação Independente de Senhas Avulsas e URLs em `Settings`
+
+- **Achado:** Em `backend/app/config/settings.py` (`_validate_production_secrets`), quando `MIGRATION_DATABASE_URL`, `DATABASE_URL`, `PLATFORM_DATABASE_URL` ou `REDIS_URL` estavam definidas, a checagem de placeholder/tamanho (`_is_placeholder` e `len < 12`) era executada **apenas** sobre a senha extraída da URL, ignorando `POSTGRES_PASSWORD`, `APP_DB_PASSWORD`, `PLATFORM_DB_PASSWORD` e `REDIS_PASSWORD` caso viessem com `"change-me"` no ambiente.
+- **Decisão:**
+  - `_validate_production_secrets` passa a validar **independentemente** tanto a senha embutida na URL (quando a URL estiver presente) quanto a senha avulsa (sempre que informada não vazia, ou obrigatória quando a URL estiver ausente).
+  - Isolamento hermético garantido também em `tests/unit/test_settings_secret_redaction.py` via limpeza de todas as chaves de `Settings.model_fields` antes de cada teste.
+
 
 
