@@ -3,11 +3,12 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import hmac
 import json
 import re
 from functools import lru_cache
 from typing import Annotated, Literal
-from urllib.parse import quote_plus, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -46,14 +47,40 @@ def _decode_aes256_key(raw_b64: str, field_name: str) -> bytes:
 
 def _build_postgres_url(user: str, password: str, host: str, port: int, db: str) -> str:
     return (
-        f"postgresql+asyncpg://{quote_plus(user)}:{quote_plus(password)}"
-        f"@{host}:{port}/{quote_plus(db)}"
+        f"postgresql+asyncpg://{quote(user, safe='')}:{quote(password, safe='')}"
+        f"@{host}:{port}/{quote(db, safe='')}"
     )
 
 
-def _extract_url_password(url: str) -> str:
+_URL_RESERVED_PASSWORD_CHARS = frozenset({"#", "@", "/", "?", ":"})
+
+
+def _extract_url_password_strict(url: str, url_name: str) -> str:
+    """Extract URL password, rejecting unencoded reserved characters without leaking values."""
+    scheme_sep = url.find("://")
+    if scheme_sep != -1:
+        rest = url[scheme_sep + 3 :]
+        at_idx = rest.rfind("@")
+        if at_idx != -1:
+            userinfo = rest[:at_idx]
+            colon_idx = userinfo.find(":")
+            if colon_idx != -1:
+                raw_pw = userinfo[colon_idx + 1 :]
+                if any(ch in _URL_RESERVED_PASSWORD_CHARS for ch in raw_pw):
+                    raise ValueError(
+                        f"{url_name} contém caracteres reservados não codificados na senha; "
+                        "use uma senha só com caracteres seguros (por exemplo hexadecimal) "
+                        "ou codifique-a em URL"
+                    )
+
     parsed = urlparse(url)
-    return parsed.password or ""
+    if parsed.password is None:
+        raise ValueError(
+            f"{url_name} contém caracteres reservados não codificados na senha; "
+            "use uma senha só com caracteres seguros (por exemplo hexadecimal) "
+            "ou codifique-a em URL"
+        )
+    return unquote(parsed.password)
 
 
 class Settings(BaseSettings):
@@ -210,7 +237,7 @@ class Settings(BaseSettings):
                 )
             )
         if self.REDIS_URL is None:
-            redis_pw = quote_plus(self.REDIS_PASSWORD.get_secret_value())
+            redis_pw = quote(self.REDIS_PASSWORD.get_secret_value(), safe="")
             self.REDIS_URL = SecretStr(
                 f"redis://:{redis_pw}@{self.REDIS_HOST}:{self.REDIS_PORT}/0"
             )
@@ -268,24 +295,30 @@ class Settings(BaseSettings):
         )
         effective_passwords: dict[str, str] = {}
         for pw_name, standalone_pw, url_name, url_secret in password_pairs:
+            url_pw: str | None = None
             if url_secret is not None:
-                url_pw = _extract_url_password(url_secret.get_secret_value())
+                url_pw = _extract_url_password_strict(url_secret.get_secret_value(), url_name)
                 if _is_placeholder(url_pw) or len(url_pw) < 12:
                     raise ValueError(
                         f"{url_name} password must be a non-placeholder secret of at least "
                         "12 characters in staging/production"
                     )
-            if standalone_pw != "" or url_secret is None:
-                if _is_placeholder(standalone_pw) or len(standalone_pw) < 12:
-                    raise ValueError(
-                        f"{pw_name} must be a non-placeholder secret of at least 12 characters "
-                        "in staging/production"
-                    )
-            effective_passwords[pw_name] = (
-                _extract_url_password(url_secret.get_secret_value())
-                if url_secret is not None
-                else standalone_pw
-            )
+            if (standalone_pw != "" or url_secret is None) and (
+                _is_placeholder(standalone_pw) or len(standalone_pw) < 12
+            ):
+                raise ValueError(
+                    f"{pw_name} must be a non-placeholder secret of at least 12 characters "
+                    "in staging/production"
+                )
+            if (
+                url_pw is not None
+                and standalone_pw != ""
+                and not hmac.compare_digest(url_pw, standalone_pw)
+            ):
+                raise ValueError(
+                    f"{pw_name} e {url_name} estão divergentes em staging/production"
+                )
+            effective_passwords[pw_name] = url_pw if url_pw is not None else standalone_pw
 
         db_pw_values = [
             effective_passwords["POSTGRES_PASSWORD"],

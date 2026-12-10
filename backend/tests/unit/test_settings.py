@@ -104,14 +104,17 @@ def test_production_rejects_reused_db_role_passwords() -> None:
 
 def test_production_rejects_weak_postgres_password_even_when_urls_are_set() -> None:
     env = _valid_prod_env()
-    env["DATABASE_URL"] = "postgresql+asyncpg://app_user:ProdAppUrlPass#2026!@db:5432/clinic"
+    env["DATABASE_URL"] = "postgresql+asyncpg://app_user:ProdAppUserPassword2026@db:5432/clinic"
     env["PLATFORM_DATABASE_URL"] = (
-        "postgresql+asyncpg://app_platform:ProdPlatUrlPass#2026!@db:5432/clinic"
+        "postgresql+asyncpg://app_platform:ProdPlatformPassword2026@db:5432/clinic"
     )
     env["MIGRATION_DATABASE_URL"] = (
-        "postgresql+asyncpg://clinic_owner:ProdMigUrlPass#2026!@db:5432/clinic"
+        "postgresql+asyncpg://clinic_owner:ProdOwnerPassword2026@db:5432/clinic"
     )
-    env["REDIS_URL"] = "redis://:ProdRedisUrlPass#2026!@redis:6379/0"
+    env["REDIS_URL"] = "redis://:ProdRedisPassword2026@redis:6379/0"
+    env["APP_DB_PASSWORD"] = "ProdAppUserPassword2026"
+    env["PLATFORM_DB_PASSWORD"] = "ProdPlatformPassword2026"
+    env["REDIS_PASSWORD"] = "ProdRedisPassword2026"
     env["POSTGRES_PASSWORD"] = "change-me"
     with pytest.raises(ValidationError, match="POSTGRES_PASSWORD"):
         Settings(_env_file=None, **env)  # type: ignore[arg-type]
@@ -119,14 +122,108 @@ def test_production_rejects_weak_postgres_password_even_when_urls_are_set() -> N
 
 def test_production_rejects_weak_url_password_even_when_standalone_strong() -> None:
     env = _valid_prod_env()
-    env["DATABASE_URL"] = "postgresql+asyncpg://app_user:ProdAppUrlPass#2026!@db:5432/clinic"
+    env["DATABASE_URL"] = "postgresql+asyncpg://app_user:ProdAppUserPassword2026@db:5432/clinic"
     env["PLATFORM_DATABASE_URL"] = (
-        "postgresql+asyncpg://app_platform:ProdPlatUrlPass#2026!@db:5432/clinic"
+        "postgresql+asyncpg://app_platform:ProdPlatformPassword2026@db:5432/clinic"
     )
     env["MIGRATION_DATABASE_URL"] = "postgresql+asyncpg://clinic_owner:change-me@db:5432/clinic"
-    env["REDIS_URL"] = "redis://:ProdRedisUrlPass#2026!@redis:6379/0"
+    env["REDIS_URL"] = "redis://:ProdRedisPassword2026@redis:6379/0"
+    env["APP_DB_PASSWORD"] = "ProdAppUserPassword2026"
+    env["PLATFORM_DB_PASSWORD"] = "ProdPlatformPassword2026"
+    env["REDIS_PASSWORD"] = "ProdRedisPassword2026"
     with pytest.raises(ValidationError, match="MIGRATION_DATABASE_URL"):
         Settings(_env_file=None, **env)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_char", ["#", "@", "/", "?", ":"])
+def test_production_rejects_unencoded_reserved_chars_in_url_password(bad_char: str) -> None:
+    env = _valid_prod_env()
+    raw_pw = f"ProdOwner{bad_char}Pass2026"
+    env["POSTGRES_PASSWORD"] = raw_pw
+    env["MIGRATION_DATABASE_URL"] = (
+        f"postgresql+asyncpg://clinic_owner:{raw_pw}@db:5432/clinic"
+    )
+    with pytest.raises(ValidationError, match="caracteres reservados") as exc_info:
+        Settings(_env_file=None, **env)  # type: ignore[arg-type]
+    assert raw_pw not in str(exc_info.value)
+
+
+def test_production_accepts_percent_encoded_reserved_chars_when_consistent() -> None:
+    from urllib.parse import quote
+
+    env = _valid_prod_env()
+    raw_pw = "ProdOwner#2026!"
+    enc_pw = quote(raw_pw, safe="")
+    env["POSTGRES_PASSWORD"] = raw_pw
+    env["MIGRATION_DATABASE_URL"] = (
+        f"postgresql+asyncpg://clinic_owner:{enc_pw}@db:5432/clinic"
+    )
+    settings = Settings(_env_file=None, **env)  # type: ignore[arg-type]
+    assert settings.POSTGRES_PASSWORD.get_secret_value() == raw_pw
+
+
+@pytest.mark.parametrize(
+    ("pw_field", "url_field"),
+    [
+        ("POSTGRES_PASSWORD", "MIGRATION_DATABASE_URL"),
+        ("APP_DB_PASSWORD", "DATABASE_URL"),
+        ("PLATFORM_DB_PASSWORD", "PLATFORM_DATABASE_URL"),
+        ("REDIS_PASSWORD", "REDIS_URL"),
+    ],
+)
+def test_production_rejects_mismatched_standalone_and_url_passwords(
+    pw_field: str,
+    url_field: str,
+) -> None:
+    env = _valid_prod_env()
+    env["APP_DB_PASSWORD"] = "ProdAppUserPassword2026"
+    env["PLATFORM_DB_PASSWORD"] = "ProdPlatformPassword2026"
+    env["POSTGRES_PASSWORD"] = "ProdOwnerPassword2026"
+    env["REDIS_PASSWORD"] = "ProdRedisPassword2026"
+    env["DATABASE_URL"] = "postgresql+asyncpg://app_user:ProdAppUserPassword2026@db:5432/clinic"
+    env["PLATFORM_DATABASE_URL"] = (
+        "postgresql+asyncpg://app_platform:ProdPlatformPassword2026@db:5432/clinic"
+    )
+    env["MIGRATION_DATABASE_URL"] = (
+        "postgresql+asyncpg://clinic_owner:ProdOwnerPassword2026@db:5432/clinic"
+    )
+    env["REDIS_URL"] = "redis://:ProdRedisPassword2026@redis:6379/0"
+
+    env[pw_field] = "DifferentStrongPassword2026"
+    with pytest.raises(ValidationError, match=f"{pw_field}.*{url_field}") as exc_info:
+        Settings(_env_file=None, **env)  # type: ignore[arg-type]
+    assert "DifferentStrongPassword2026" not in str(exc_info.value)
+
+
+def test_component_passwords_with_reserved_chars_and_spaces_roundtrip_in_urls() -> None:
+    from urllib.parse import unquote, urlparse
+
+    env = _valid_prod_env()
+    special_postgres_pw = "Pg#Pass@:/% 2026!"
+    special_app_pw = "App#Pass@:/% 2026!"
+    special_plat_pw = "Plat#Pass@:/% 2026!"
+    special_redis_pw = "Redis#Pass@:/% 2026!"
+
+    env["POSTGRES_PASSWORD"] = special_postgres_pw
+    env["APP_DB_PASSWORD"] = special_app_pw
+    env["PLATFORM_DB_PASSWORD"] = special_plat_pw
+    env["REDIS_PASSWORD"] = special_redis_pw
+    env["POSTGRES_HOST"] = "db-test"
+    env["POSTGRES_DB"] = "clinic_test"
+
+    settings = Settings(_env_file=None, **env)  # type: ignore[arg-type]
+
+    mig_parsed = urlparse(settings.migration_database_url)
+    app_parsed = urlparse(settings.database_url)
+    plat_parsed = urlparse(settings.platform_database_url)
+    redis_parsed = urlparse(settings.redis_url)
+
+    assert mig_parsed.hostname == "db-test"
+    assert mig_parsed.username == "clinic_owner"
+    assert unquote(mig_parsed.password or "") == special_postgres_pw
+    assert unquote(app_parsed.password or "") == special_app_pw
+    assert unquote(plat_parsed.password or "") == special_plat_pw
+    assert unquote(redis_parsed.password or "") == special_redis_pw
 
 
 def test_encryption_keyring_rotation_parses_multiple_keys() -> None:

@@ -70,14 +70,16 @@ def _valid_prod_sentinel_env() -> dict[str, str]:
         "APP_DB_PASSWORD": "SENTINEL_APP_DB_PASSWORD_005",
         "PLATFORM_DB_PASSWORD": "SENTINEL_PLATFORM_DB_PASSWORD_006",
         "REDIS_PASSWORD": "SENTINEL_REDIS_PASSWORD_007",
-        "DATABASE_URL": "postgresql+asyncpg://app_user:SENTINEL_DBURL_APP_008@db:5432/clinic",
+        "DATABASE_URL": (
+            "postgresql+asyncpg://app_user:SENTINEL_APP_DB_PASSWORD_005@db:5432/clinic"
+        ),
         "PLATFORM_DATABASE_URL": (
-            "postgresql+asyncpg://app_platform:SENTINEL_DBURL_PLAT_009@db:5432/clinic"
+            "postgresql+asyncpg://app_platform:SENTINEL_PLATFORM_DB_PASSWORD_006@db:5432/clinic"
         ),
         "MIGRATION_DATABASE_URL": (
-            "postgresql+asyncpg://clinic_owner:SENTINEL_DBURL_MIG_010@db:5432/clinic"
+            "postgresql+asyncpg://clinic_owner:SENTINEL_POSTGRES_PASSWORD_004@db:5432/clinic"
         ),
-        "REDIS_URL": "redis://:SENTINEL_REDISURL_011@redis:6379/0",
+        "REDIS_URL": "redis://:SENTINEL_REDIS_PASSWORD_007@redis:6379/0",
         "METRICS_TOKEN": "SENTINEL_METRICS_TOKEN_012",
         "SEED_PASSWORD": "SENTINEL_SEED_PASSWORD_013",
         "SMTP_PASSWORD": "SENTINEL_SMTP_PASSWORD_014",
