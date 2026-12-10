@@ -16,11 +16,13 @@ from app.core.errors import AppError, AuthorizationError, ProblemDetail
 from app.core.rbac import Action
 from app.core.tenancy import AuthenticatedUser
 from app.schemas.appointments import (
+    AppointmentCancelRequest,
     AppointmentCreateRequest,
     AppointmentDetailResponse,
     AppointmentListQuery,
     AppointmentReadResponse,
     AppointmentResponse,
+    AppointmentStatusUpdateRequest,
 )
 from app.schemas.common import PaginatedResponse
 from app.services.availability import AvailabilityCache
@@ -154,3 +156,89 @@ async def get_appointment(
         user=user,
         appointment_id=appointment_id,
     )
+
+
+@router.post(
+    "/{appointment_id}/status",
+    response_model=AppointmentResponse,
+    responses={
+        403: {"model": ProblemDetail, "description": "Sem permissão ou clínica suspensa"},
+        404: {"model": ProblemDetail, "description": "Agendamento não encontrado"},
+        422: {"model": ProblemDetail, "description": "Transição ou motivo inválido"},
+    },
+    summary="Alterar status do agendamento",
+)
+async def transition_appointment_status(
+    appointment_id: uuid.UUID,
+    payload: AppointmentStatusUpdateRequest,
+    request: Request,
+    user: Annotated[
+        AuthenticatedUser,
+        Depends(require_clinic_permission(Action.APPOINTMENTS_READ_OWN)),
+    ],
+    session: Annotated[AsyncSession, Depends(get_tenant_session)],
+    clock: Annotated[Clock, Depends(get_booking_clock)],
+    client_ip: Annotated[str, Depends(get_client_ip)],
+) -> AppointmentResponse:
+    if user.clinic_id is None:
+        raise AuthorizationError("Usuário não está vinculado a uma clínica.")
+    request_id = getattr(request.state, "request_id", None)
+    result, should_invalidate = await BookingService(
+        session=session, clock=clock
+    ).transition_status(
+        user=user,
+        appointment_id=appointment_id,
+        to_status=payload.to_status,
+        reason=payload.reason,
+        ip=client_ip,
+        request_id=str(request_id) if request_id is not None else None,
+    )
+    await session.commit()
+    if should_invalidate:
+        await AvailabilityCache(_redis_from_request(request)).bump_professional(
+            user.clinic_id, result.professional_id
+        )
+    return result
+
+
+@router.post(
+    "/{appointment_id}/cancel",
+    response_model=AppointmentResponse,
+    responses={
+        403: {"model": ProblemDetail, "description": "Sem permissão ou clínica suspensa"},
+        404: {"model": ProblemDetail, "description": "Agendamento não encontrado"},
+        422: {"model": ProblemDetail, "description": "Cancelamento não permitido ou sem motivo"},
+    },
+    summary="Cancelar agendamento clínico",
+)
+async def cancel_appointment(
+    appointment_id: uuid.UUID,
+    payload: AppointmentCancelRequest,
+    request: Request,
+    user: Annotated[
+        AuthenticatedUser,
+        Depends(require_clinic_permission(Action.APPOINTMENTS_CANCEL)),
+    ],
+    session: Annotated[AsyncSession, Depends(get_tenant_session)],
+    clock: Annotated[Clock, Depends(get_booking_clock)],
+    client_ip: Annotated[str, Depends(get_client_ip)],
+) -> AppointmentResponse:
+    if user.clinic_id is None:
+        raise AuthorizationError("Usuário não está vinculado a uma clínica.")
+    request_id = getattr(request.state, "request_id", None)
+    result, should_invalidate = await BookingService(
+        session=session, clock=clock
+    ).transition_status(
+        user=user,
+        appointment_id=appointment_id,
+        to_status=AppointmentStatus.CANCELADO,
+        reason=payload.reason,
+        ip=client_ip,
+        request_id=str(request_id) if request_id is not None else None,
+    )
+    await session.commit()
+    if should_invalidate:
+        await AvailabilityCache(_redis_from_request(request)).bump_professional(
+            user.clinic_id, result.professional_id
+        )
+    return result

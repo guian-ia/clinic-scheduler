@@ -10,9 +10,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.appointments import (
+    SLOT_RELEASING_STATUSES,
     AppointmentSource,
     AppointmentStatus,
     PaymentType,
+    authorize_status_transition,
     ensure_min_booking_notice,
     ensure_not_in_past,
     ensure_within_booking_horizon,
@@ -456,3 +458,81 @@ class BookingService:
                 for item in ordered_history
             ],
         )
+
+    async def transition_status(
+        self,
+        *,
+        user: AuthenticatedUser,
+        appointment_id: uuid.UUID,
+        to_status: AppointmentStatus,
+        reason: str | None = None,
+        ip: str | None = None,
+        request_id: str | None = None,
+    ) -> tuple[AppointmentResponse, bool]:
+        """Atomically transition appointment status, append history, and record audit."""
+        if user.clinic_id is None:
+            raise AuthorizationError("Usuário não está vinculado a uma clínica.")
+
+        clinic_id = user.clinic_id
+        appt = await self._repo.get_appointment_for_update(clinic_id, appointment_id)
+        if appt is None:
+            raise NotFoundError("Agendamento não encontrado.")
+
+        current, target = authorize_status_transition(
+            user=user,
+            resource_professional_id=appt.professional_id,
+            current_status=appt.status,
+            target_status=to_status,
+        )
+
+        cleaned_reason = reason.strip() if reason is not None else None
+        if cleaned_reason == "":
+            cleaned_reason = None
+
+        if target == AppointmentStatus.CANCELADO and (
+            cleaned_reason is None or len(cleaned_reason) < 3
+        ):
+            raise AppError(
+                "Motivo do cancelamento deve ter pelo menos 3 caracteres.",
+                status_code=422,
+                error_code="cancellation_reason_required",
+                title="Motivo obrigatório",
+            )
+
+        now = self._clock.now()
+        appt.status = target.value
+        appt.updated_at = now
+        if target == AppointmentStatus.CANCELADO:
+            appt.cancelled_reason = cleaned_reason
+
+        self._repo.add_status_history(
+            AppointmentStatusHistory(
+                clinic_id=clinic_id,
+                appointment_id=appt.id,
+                from_status=current.value,
+                to_status=target.value,
+                changed_by=user.user_id,
+                reason=cleaned_reason,
+                changed_at=now,
+            )
+        )
+        await self._audit.record(
+            clinic_id=clinic_id,
+            actor_user_id=user.user_id,
+            actor_type="user",
+            action=(
+                "appointment.cancelled"
+                if target == AppointmentStatus.CANCELADO
+                else "appointment.status_changed"
+            ),
+            entity="appointment",
+            entity_id=appt.id,
+            before={"status": current.value},
+            after={"status": target.value, "has_reason": cleaned_reason is not None},
+            ip=ip,
+            request_id=request_id,
+        )
+
+        await self._session.flush()
+        await self._session.refresh(appt)
+        return AppointmentResponse.model_validate(appt), target in SLOT_RELEASING_STATUSES

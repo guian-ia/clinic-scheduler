@@ -71,6 +71,21 @@ class BookingRepository:
         )
         return (await self._session.execute(stmt)).scalar_one_or_none()
 
+    async def get_appointment_for_update(
+        self,
+        clinic_id: uuid.UUID,
+        appointment_id: uuid.UUID,
+    ) -> Appointment | None:
+        stmt = (
+            select(Appointment)
+            .where(
+                Appointment.clinic_id == clinic_id,
+                Appointment.id == appointment_id,
+            )
+            .with_for_update()
+        )
+        return (await self._session.execute(stmt)).scalar_one_or_none()
+
     def add_appointment(self, appointment: Appointment) -> None:
         self._session.add(appointment)
 

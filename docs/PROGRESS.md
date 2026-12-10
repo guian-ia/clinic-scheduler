@@ -190,3 +190,17 @@ Este arquivo registra a execução fase a fase de acordo com `docs/SPEC.md` §14
   - Filtros (`from`/`to` convertidos no fuso da clínica via `local_wall_time_to_utc`, `professional_id`, `patient_id`, `status`), validação `<= 366` dias (`422 invalid_date_range`), paginação estável (`starts_at ASC, id ASC`, `limit` 1..100, `offset`, `total`), `JOIN Patient` + `selectinload(status_history)` sem N+1.
   - Escopo RBAC (`APPOINTMENTS_READ_OWN` para `professional` forçando `professional_id` do token e retornando `404` para consultas de colegas; `PATIENTS_CONTACT_VIEW` controlando `phone_e164`/`email`) e bloqueio de clínica suspensa (`require_active_clinic(allow_suspended=False)`).
   - Testes TDD em `tests/unit/test_bloco3c32_list_schemas.py` e `tests/integration/test_bloco3c32_booking_read_integration.py`.
+
+---
+
+## Fase 3 — Backend: Bloco 3C.3.3 (Transições de Status e Cancelamento)
+
+- **Status:** Implementado na branch `phase-3c/3c3-agendamentos` (execução de `ruff`, `mypy --strict` e `pytest` no `api-dev` pendente fora do sandbox).
+- **Entregáveis:**
+  - `POST /api/v1/appointments/{id}/status` e `POST /api/v1/appointments/{id}/cancel` (`app/api/v1/appointments.py`) delegando ao método central `BookingService.transition_status` (`app/services/bookings.py`).
+  - `BookingRepository.get_appointment_for_update` (`SELECT ... FOR UPDATE` sob RLS) prevenindo corridas entre transições simultâneas.
+  - Validação centralizada via `authorize_status_transition` (RBAC + escopo `belongs_to_professional` + máquina de estados do 3C.1), motivo obrigatório (`>= 3` chars) para `cancelado` persistido em `cancelled_reason`, histórico append-only `appointment_status_history` e auditoria sem PII na mesma transação.
+  - Invalidação pós-commit em Redis via `AvailabilityCache.bump_professional` apenas quando `target in SLOT_RELEASING_STATUSES` (`cancelado`, `nao_compareceu`).
+  - `ConfigDict(extra="forbid")` em `AppointmentCancelRequest` e `AppointmentStatusUpdateRequest`.
+  - Testes TDD em `tests/unit/test_bloco3c33_status_and_cancel.py` e `tests/integration/test_bloco3c33_booking_status_integration.py`.
+- **Próximo passo autorizado (mediante aprovação):** Bloco 3C.3.4 (`POST /api/v1/appointments/{id}/reschedule`).

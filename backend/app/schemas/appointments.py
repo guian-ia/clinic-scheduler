@@ -102,6 +102,8 @@ class AppointmentRescheduleRequest(BaseModel):
 class AppointmentCancelRequest(BaseModel):
     """Staff cancellation payload requiring explicit reason (§4.6)."""
 
+    model_config = ConfigDict(extra="forbid")
+
     reason: str = Field(min_length=3, max_length=500)
 
     @field_validator("reason")
@@ -115,6 +117,8 @@ class AppointmentCancelRequest(BaseModel):
 
 class AppointmentStatusUpdateRequest(BaseModel):
     """Explicit appointment status transition payload (§4.8)."""
+
+    model_config = ConfigDict(extra="forbid")
 
     to_status: AppointmentStatus
     reason: str | None = Field(default=None, max_length=500)
