@@ -102,6 +102,33 @@ def test_production_rejects_reused_db_role_passwords() -> None:
         Settings(_env_file=None, **env)  # type: ignore[arg-type]
 
 
+def test_production_rejects_weak_postgres_password_even_when_urls_are_set() -> None:
+    env = _valid_prod_env()
+    env["DATABASE_URL"] = "postgresql+asyncpg://app_user:ProdAppUrlPass#2026!@db:5432/clinic"
+    env["PLATFORM_DATABASE_URL"] = (
+        "postgresql+asyncpg://app_platform:ProdPlatUrlPass#2026!@db:5432/clinic"
+    )
+    env["MIGRATION_DATABASE_URL"] = (
+        "postgresql+asyncpg://clinic_owner:ProdMigUrlPass#2026!@db:5432/clinic"
+    )
+    env["REDIS_URL"] = "redis://:ProdRedisUrlPass#2026!@redis:6379/0"
+    env["POSTGRES_PASSWORD"] = "change-me"
+    with pytest.raises(ValidationError, match="POSTGRES_PASSWORD"):
+        Settings(_env_file=None, **env)  # type: ignore[arg-type]
+
+
+def test_production_rejects_weak_url_password_even_when_standalone_strong() -> None:
+    env = _valid_prod_env()
+    env["DATABASE_URL"] = "postgresql+asyncpg://app_user:ProdAppUrlPass#2026!@db:5432/clinic"
+    env["PLATFORM_DATABASE_URL"] = (
+        "postgresql+asyncpg://app_platform:ProdPlatUrlPass#2026!@db:5432/clinic"
+    )
+    env["MIGRATION_DATABASE_URL"] = "postgresql+asyncpg://clinic_owner:change-me@db:5432/clinic"
+    env["REDIS_URL"] = "redis://:ProdRedisUrlPass#2026!@redis:6379/0"
+    with pytest.raises(ValidationError, match="MIGRATION_DATABASE_URL"):
+        Settings(_env_file=None, **env)  # type: ignore[arg-type]
+
+
 def test_encryption_keyring_rotation_parses_multiple_keys() -> None:
     env = _valid_prod_env()
     key_v1 = env["DATA_ENCRYPTION_KEY"]
