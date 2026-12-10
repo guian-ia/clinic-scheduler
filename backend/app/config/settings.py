@@ -9,7 +9,7 @@ from functools import lru_cache
 from typing import Annotated, Literal
 from urllib.parse import quote_plus, urlparse
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 _PLACEHOLDER_SECRETS = frozenset(
@@ -64,6 +64,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=True,
+        hide_input_in_errors=True,
     )
 
     ENV: Literal["development", "test", "staging", "production"] = "development"
@@ -238,40 +239,58 @@ class Settings(BaseSettings):
         if _is_placeholder(self.METRICS_TOKEN.get_secret_value()):
             raise ValueError("METRICS_TOKEN must be configured in staging/production")
 
-        # Validate DB & Redis passwords aren't placeholders (either standalone or embedded in URLs)
-        role_passwords = {
-            "POSTGRES_PASSWORD": (
-                _extract_url_password(self.MIGRATION_DATABASE_URL.get_secret_value())
-                if self.MIGRATION_DATABASE_URL
-                else self.POSTGRES_PASSWORD.get_secret_value()
+        # Validate DB & Redis passwords independently (both standalone and URL-embedded)
+        password_pairs: tuple[tuple[str, str, str, SecretStr | None], ...] = (
+            (
+                "POSTGRES_PASSWORD",
+                self.POSTGRES_PASSWORD.get_secret_value(),
+                "MIGRATION_DATABASE_URL",
+                self.MIGRATION_DATABASE_URL,
             ),
-            "APP_DB_PASSWORD": (
-                _extract_url_password(self.DATABASE_URL.get_secret_value())
-                if self.DATABASE_URL
-                else self.APP_DB_PASSWORD.get_secret_value()
+            (
+                "APP_DB_PASSWORD",
+                self.APP_DB_PASSWORD.get_secret_value(),
+                "DATABASE_URL",
+                self.DATABASE_URL,
             ),
-            "PLATFORM_DB_PASSWORD": (
-                _extract_url_password(self.PLATFORM_DATABASE_URL.get_secret_value())
-                if self.PLATFORM_DATABASE_URL
-                else self.PLATFORM_DB_PASSWORD.get_secret_value()
+            (
+                "PLATFORM_DB_PASSWORD",
+                self.PLATFORM_DB_PASSWORD.get_secret_value(),
+                "PLATFORM_DATABASE_URL",
+                self.PLATFORM_DATABASE_URL,
             ),
-            "REDIS_PASSWORD": (
-                _extract_url_password(self.REDIS_URL.get_secret_value())
-                if self.REDIS_URL
-                else self.REDIS_PASSWORD.get_secret_value()
+            (
+                "REDIS_PASSWORD",
+                self.REDIS_PASSWORD.get_secret_value(),
+                "REDIS_URL",
+                self.REDIS_URL,
             ),
-        }
-        for name, pw in role_passwords.items():
-            if _is_placeholder(pw) or len(pw) < 12:
-                raise ValueError(
-                    f"{name} must be a non-placeholder secret of at least 12 characters "
-                    "in staging/production"
-                )
+        )
+        effective_passwords: dict[str, str] = {}
+        for pw_name, standalone_pw, url_name, url_secret in password_pairs:
+            if url_secret is not None:
+                url_pw = _extract_url_password(url_secret.get_secret_value())
+                if _is_placeholder(url_pw) or len(url_pw) < 12:
+                    raise ValueError(
+                        f"{url_name} password must be a non-placeholder secret of at least "
+                        "12 characters in staging/production"
+                    )
+            if standalone_pw != "" or url_secret is None:
+                if _is_placeholder(standalone_pw) or len(standalone_pw) < 12:
+                    raise ValueError(
+                        f"{pw_name} must be a non-placeholder secret of at least 12 characters "
+                        "in staging/production"
+                    )
+            effective_passwords[pw_name] = (
+                _extract_url_password(url_secret.get_secret_value())
+                if url_secret is not None
+                else standalone_pw
+            )
 
         db_pw_values = [
-            role_passwords["POSTGRES_PASSWORD"],
-            role_passwords["APP_DB_PASSWORD"],
-            role_passwords["PLATFORM_DB_PASSWORD"],
+            effective_passwords["POSTGRES_PASSWORD"],
+            effective_passwords["APP_DB_PASSWORD"],
+            effective_passwords["PLATFORM_DB_PASSWORD"],
         ]
         if len(set(db_pw_values)) != len(db_pw_values):
             raise ValueError(
@@ -365,12 +384,29 @@ class Settings(BaseSettings):
         return self.REDIS_URL.get_secret_value()
 
 
+class SettingsConfigurationError(RuntimeError):
+    """Raised when application settings fail validation without exposing raw inputs."""
+
+
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    """Return cached Settings instance."""
-    return Settings()
+    """Return cached Settings instance without exposing raw secret inputs on failure."""
+    try:
+        return Settings()
+    except ValidationError as exc:
+        raise SettingsConfigurationError(format_settings_validation_error(exc)) from None
 
 
 def clear_settings_cache() -> None:
     """Clear settings cache (intended for tests)."""
     get_settings.cache_clear()
+
+
+def format_settings_validation_error(exc: ValidationError) -> str:
+    """Format Pydantic ValidationError with field names and messages only (no inputs)."""
+    parts: list[str] = []
+    for err in exc.errors(include_input=False, include_url=False, include_context=False):
+        loc = ".".join(str(segment) for segment in err.get("loc", ())) or "config"
+        msg = str(err.get("msg", "valor inválido"))
+        parts.append(f"{loc}: {msg}")
+    return "; ".join(parts) if parts else "Configuração inválida."

@@ -9,6 +9,7 @@ import sys
 
 from pydantic import BaseModel, EmailStr, ValidationError
 
+from app.config.settings import SettingsConfigurationError, format_settings_validation_error
 from app.core.rbac import Role
 from app.core.security import hash_password, validate_password_strength
 from app.database.session import dispose_engines, platform_sessionmaker
@@ -56,6 +57,15 @@ def main() -> int:
     password = os.getenv("SUPER_ADMIN_PASSWORD") or getpass.getpass("Super Admin senha: ")
     try:
         asyncio.run(create_super_admin(email, password))
+    except SettingsConfigurationError as exc:
+        print(f"Erro de configuração: {exc}", file=sys.stderr)
+        return 1
+    except ValidationError as exc:
+        print(
+            f"Erro de configuração: {format_settings_validation_error(exc)}",
+            file=sys.stderr,
+        )
+        return 1
     except ValueError as exc:
         print(f"Erro: {exc}", file=sys.stderr)
         return 1

@@ -13,10 +13,16 @@ import uuid
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config.settings import Settings, get_settings
+from app.config.settings import (
+    Settings,
+    SettingsConfigurationError,
+    format_settings_validation_error,
+    get_settings,
+)
 from app.core.rbac import Role
 from app.core.security import hash_password, validate_password_strength
 from app.database.session import dispose_engines, platform_sessionmaker
@@ -856,6 +862,13 @@ def main() -> int:
         validate_seed_environment(get_settings())
         resolve_seed_password()
         counts = asyncio.run(run_seed())
+    except SettingsConfigurationError as exc:
+        print(f"Erro de configuração no seed de desenvolvimento: {exc}", file=sys.stderr)
+        return 1
+    except ValidationError as exc:
+        msg = format_settings_validation_error(exc)
+        print(f"Erro de configuração no seed de desenvolvimento: {msg}", file=sys.stderr)
+        return 1
     except (RuntimeError, ValueError) as exc:
         print(f"Erro no seed de desenvolvimento: {exc}", file=sys.stderr)
         return 1

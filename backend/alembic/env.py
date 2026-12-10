@@ -3,13 +3,18 @@ from __future__ import annotations
 import asyncio
 from logging.config import fileConfig
 
+from pydantic import ValidationError
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 import app.models  # noqa: F401  # ensure all ORM models register in Base.metadata
 from alembic import context
-from app.config.settings import get_settings
+from app.config.settings import (
+    SettingsConfigurationError,
+    format_settings_validation_error,
+    get_settings,
+)
 from app.database.base import Base
 
 config = context.config
@@ -21,7 +26,14 @@ target_metadata = Base.metadata
 
 
 def _get_migration_url() -> str:
-    return get_settings().migration_database_url
+    try:
+        return get_settings().migration_database_url
+    except SettingsConfigurationError as exc:
+        raise RuntimeError(f"Erro de configuração nas migrations: {exc}") from None
+    except ValidationError as exc:
+        raise RuntimeError(
+            f"Erro de configuração nas migrations: {format_settings_validation_error(exc)}"
+        ) from None
 
 
 def run_migrations_offline() -> None:
