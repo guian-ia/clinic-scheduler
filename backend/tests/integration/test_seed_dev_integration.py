@@ -5,7 +5,6 @@ import subprocess
 import sys
 from datetime import date, timedelta
 from pathlib import Path
-from urllib.parse import urlparse
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -31,6 +30,7 @@ from app.models import (
     WorkingHour,
 )
 from scripts.seed_dev import run_seed
+from tests.db_guard import validate_test_database_url
 
 _BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
@@ -55,13 +55,7 @@ def _next_monday_iso() -> str:
 
 
 def _assert_test_database_target() -> None:
-    parsed = urlparse(get_settings().platform_database_url)
-    assert parsed.hostname == "db-test", (
-        f"Refusing to run seed integration test against non-test host: {parsed.hostname!r}"
-    )
-    assert parsed.path == "/clinic_test", (
-        f"Refusing to run seed integration test against non-test DB: {parsed.path!r}"
-    )
+    validate_test_database_url(get_settings().platform_database_url)
 
 
 async def _cleanup_seeded_data() -> None:
