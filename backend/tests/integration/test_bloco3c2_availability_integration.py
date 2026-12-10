@@ -545,7 +545,7 @@ async def test_availability_rbac_suspended_clinic_and_inactive_entities() -> Non
     target_day = (datetime.now(UTC) + timedelta(days=2)).date()
     day_str = target_day.isoformat()
     seeded = await _seed_clinic_setup(timezone_name="America/Sao_Paulo", min_notice_minutes=0)
-    suspended = await _seed_clinic_setup(clinic_status="suspensa")
+    suspended = await _seed_clinic_setup(clinic_status="ativa")
     inactive_prof = await _seed_clinic_setup(prof_active=False)
     inactive_svc = await _seed_clinic_setup(service_active=False)
 
@@ -558,6 +558,11 @@ async def test_availability_rbac_suspended_clinic_and_inactive_entities() -> Non
                 ac, seeded["recep_denied_email"], seeded["password"]
             )
             susp_tok = await _login(ac, suspended["admin_email"], suspended["password"])
+            async with platform_sessionmaker() as session, session.begin():
+                await session.execute(
+                    text("UPDATE clinics SET status = 'suspensa' WHERE id = :cid"),
+                    {"cid": uuid.UUID(suspended["clinic_id"])},
+                )
             inact_p_tok = await _login(ac, inactive_prof["admin_email"], inactive_prof["password"])
             inact_s_tok = await _login(ac, inactive_svc["admin_email"], inactive_svc["password"])
 

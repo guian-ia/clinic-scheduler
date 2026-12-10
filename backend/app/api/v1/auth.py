@@ -5,7 +5,11 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_user, get_platform_session, get_redis_client
+from app.api.deps import (
+    get_platform_session,
+    get_redis_client,
+    require_active_clinic,
+)
 from app.config.settings import Settings, get_settings
 from app.core.clock import Clock, get_clock
 from app.core.errors import AuthorizationError
@@ -60,6 +64,7 @@ def _require_csrf_header(request: Request) -> None:
     response_model=AccessTokenResponse,
     responses={
         401: AUTH_ERROR_RESPONSES[401],
+        403: AUTH_ERROR_RESPONSES[403],
         422: AUTH_ERROR_RESPONSES[422],
         429: AUTH_ERROR_RESPONSES[429],
     },
@@ -181,11 +186,14 @@ async def logout(
 @router.get(
     "/me",
     response_model=MeResponse,
-    responses={401: AUTH_ERROR_RESPONSES[401]},
+    responses={
+        401: AUTH_ERROR_RESPONSES[401],
+        403: AUTH_ERROR_RESPONSES[403],
+    },
     summary="Retornar perfil, permissões e status da clínica do usuário autenticado",
 )
 async def get_me(
-    user: Annotated[AuthenticatedUser, Depends(get_current_user)],
+    user: Annotated[AuthenticatedUser, Depends(require_active_clinic(allow_suspended=False))],
 ) -> MeResponse:
     return MeResponse(
         user_id=user.user_id,

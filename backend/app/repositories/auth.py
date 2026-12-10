@@ -6,7 +6,7 @@ from datetime import datetime
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Professional, RefreshToken, User
+from app.models import Clinic, Professional, RefreshToken, User
 
 
 class AuthRepository:
@@ -23,6 +23,10 @@ class AuthRepository:
 
     async def get_user_by_id(self, user_id: uuid.UUID) -> User | None:
         stmt = select(User).where(User.id == user_id)
+        return (await self._session.execute(stmt)).scalar_one_or_none()
+
+    async def get_clinic_status(self, clinic_id: uuid.UUID) -> str | None:
+        stmt = select(Clinic.status).where(Clinic.id == clinic_id)
         return (await self._session.execute(stmt)).scalar_one_or_none()
 
     async def get_professional_id_for_user(self, user_id: uuid.UUID) -> uuid.UUID | None:

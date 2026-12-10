@@ -280,6 +280,7 @@ Aplicando `@threat-modeling-expert` e `@secrets-management` sobre o DDL e infrae
   - `exc.errors()` bruto **nunca** deve ser logado ou serializado (por conter `"input"`). `get_settings()` captura `ValidationError` e levanta `SettingsConfigurationError(format_settings_validation_error(exc)) from None` (suprimindo `__context__` e `__cause__`), usando `exc.errors(include_input=False, include_url=False, include_context=False)`.
   - Entrypoints (`scripts/seed_dev.py`, `scripts/create_super_admin.py` e `alembic/env.py`) tratam `SettingsConfigurationError` e `ValidationError` sem expor valores de entrada.
   - Registrado em `docs/DEPLOY.md` o requisito de desativar captura de variáveis locais em futuros coletores de erro.
+  - **Nota complementar (lacuna em URLs e opção futura de DSN):** identificou-se que caracteres reservados (`#`, `@`, `/`, `?`, `:`) não codificados em senhas dentro de URLs interpoladas pelo Compose quebravam `urlparse` (ex.: `#` iniciava fragmento, retornando senha `None` e mascarando validações). O validador agora rejeita caracteres reservados não codificados na senha da URL e exige consistência entre a senha avulsa e a senha decodificada da URL em `staging`/`production`. **Opção futura:** montar a DSN por componentes (`URL.create(...)` do SQLAlchemy / parâmetros separados do Redis) diretamente no código Python, eliminando interpolação de senha em string no `docker-compose.yml`.
 
 ---
 
@@ -289,6 +290,17 @@ Aplicando `@threat-modeling-expert` e `@secrets-management` sobre o DDL e infrae
 - **Decisão:**
   - `_validate_production_secrets` passa a validar **independentemente** tanto a senha embutida na URL (quando a URL estiver presente) quanto a senha avulsa (sempre que informada não vazia, ou obrigatória quando a URL estiver ausente).
   - Isolamento hermético garantido também em `tests/unit/test_settings_secret_redaction.py` via limpeza de todas as chaves de `Settings.model_fields` antes de cada teste.
+
+---
+
+## ADR-031 — Bloqueio de Autenticação, Refresh e `/auth/me` para Clínica Suspensa e Trava de Banco de Teste
+
+- **Contexto:** Clínicas com `status = 'suspensa'` ainda conseguiam obter tokens em `POST /api/v1/auth/login`, renovar sessão em `POST /api/v1/auth/refresh` e consultar `GET /api/v1/auth/me`. Além disso, testes de integração sem trava global podiam executar contra o banco de desenvolvimento.
+- **Decisão:**
+  - **Erro `403 clinic_suspended` (`problem+json`) após autenticação válida:** em `AuthService.login`, a verificação de `Clinic.status == 'suspensa'` ocorre **somente após** `verify_password` bem-sucedido; senhas incorretas continuam retornando `401 authentication_failed` genérico para não vazar o estado da clínica a chamadores não autenticados. Em `AuthService.refresh`, o status da clínica é verificado antes de rotacionar ou emitir novos tokens.
+  - **`GET /api/v1/auth/me`:** passa a exigir `require_active_clinic(allow_suspended=False)`, mantendo `get_current_user` + `allow_suspended=True` disponível apenas para rotas explícitas como exportação LGPD (`/patients/{id}/export`) e preservando `super_admin` (`clinic_id=None`).
+  - **Trava global de banco de teste (`tests/db_guard.py` + `tests/conftest.py`):** todo teste marcado com `@pytest.mark.integration` valida que `DATABASE_URL`, `PLATFORM_DATABASE_URL`, `MIGRATION_DATABASE_URL` e `SELECT current_database()` apontam exclusivamente para `host='db-test'` e `db='clinic_test'`.
+  - **Codificação RFC 3986 de URLs:** `_build_postgres_url` e `REDIS_URL` em `Settings` usam `urllib.parse.quote(..., safe="")` para preservar `#`, `@`, `:`, `/`, `%` e espaço sem perda na decodificação com `unquote`.
 
 
 

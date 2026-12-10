@@ -15,7 +15,7 @@ AUTH_ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
     },
     403: {
         "model": ProblemDetail,
-        "description": "Header CSRF ausente ou acesso negado",
+        "description": "Header CSRF ausente, clínica suspensa ou acesso negado",
     },
     422: {
         "model": ProblemDetail,

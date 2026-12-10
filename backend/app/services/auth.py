@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.settings import Settings
 from app.core.clock import Clock
-from app.core.errors import AuthenticationError
+from app.core.errors import AuthenticationError, ClinicSuspendedError
 from app.core.rbac import Role
 from app.core.security import (
     create_access_token,
@@ -100,6 +100,13 @@ class AuthService:
             await self._record_failed_attempt(user, now=now, ip=ip, request_id=request_id)
             await self._session.commit()
             raise AuthenticationError(_GENERIC_LOGIN_ERROR)
+
+        if user.clinic_id is not None:
+            clinic_status = await self._repo.get_clinic_status(user.clinic_id)
+            if clinic_status == "suspensa":
+                raise ClinicSuspendedError(
+                    "Clínica suspensa. Regularize a assinatura para continuar."
+                )
 
         user.failed_login_count = 0
         user.locked_until = None
@@ -198,6 +205,13 @@ class AuthService:
         user = await self._repo.get_user_by_id(token_row.user_id)
         if user is None or not user.active:
             raise AuthenticationError("Usuário inativo ou inexistente.")
+
+        if user.clinic_id is not None:
+            clinic_status = await self._repo.get_clinic_status(user.clinic_id)
+            if clinic_status == "suspensa":
+                raise ClinicSuspendedError(
+                    "Clínica suspensa. Regularize a assinatura para continuar."
+                )
 
         if token_row.rotated_at is not None:
             elapsed = (now - token_row.rotated_at).total_seconds()
