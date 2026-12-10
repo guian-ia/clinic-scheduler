@@ -302,5 +302,21 @@ Aplicando `@threat-modeling-expert` e `@secrets-management` sobre o DDL e infrae
   - **Trava global de banco de teste (`tests/db_guard.py` + `tests/conftest.py`):** todo teste marcado com `@pytest.mark.integration` valida que `DATABASE_URL`, `PLATFORM_DATABASE_URL`, `MIGRATION_DATABASE_URL` e `SELECT current_database()` apontam exclusivamente para `host='db-test'` e `db='clinic_test'`.
   - **Codificação RFC 3986 de URLs:** `_build_postgres_url` e `REDIS_URL` em `Settings` usam `urllib.parse.quote(..., safe="")` para preservar `#`, `@`, `:`, `/`, `%` e espaço sem perda na decodificação com `unquote`.
 
+---
+
+## ADR-032 — Bloco 3C.3: Agendamentos, Idempotência Transacional, Concorrência e Modelo de Ameaças
+
+- **Contexto:** O Bloco 3C.3 implementa a escrita e leitura de agendamentos (`POST /api/v1/appointments` no 3C.3.1, seguido de listagem, transições de status e reagendamento).
+- **Decisões:**
+  - **Idempotência transacional (`idempotency_keys`, migration `0004_idempotency_keys`):** tabela dedicada no PostgreSQL com RLS + `FORCE ROW LEVEL SECURITY` e grants para `app_user` e `app_platform`. Armazena `key_hash` (SHA-256) e `request_hash` (SHA-256 do payload canônico) escopados por `(clinic_id, user_id, route, key_hash)`, além de `appointment_id` e `status_code` **sem PII** (no replay, o `AppointmentResponse` é remontado a partir do agendamento). Concorrência com a mesma chave usa `INSERT ... ON CONFLICT DO NOTHING` — requisições paralelas recebem o agendamento criado ou `409 idempotency_in_progress`, nunca duplicata; payload divergente retorna `409 idempotency_conflict`.
+  - **Expiração e limpeza (24 h):** chaves expiram após 24 h (`expires_at`, índice `ix_idempotency_keys_expires_at`); chaves expiradas são removidas sob demanda na reutilização da mesma chave e em lote por job periódico futuro (`DELETE FROM idempotency_keys WHERE expires_at <= now()`).
+  - **Concorrência de horário:** garantida no banco pelas `ExcludeConstraint` (`no_overlap_professional` e `no_overlap_room`) dentro de `SAVEPOINT` (`begin_nested()`), devolvendo ao cliente o código uniforme `409 slot_unavailable` (`problem+json`) e distinguindo a constraint violada apenas em log estruturado interno.
+  - **`notification_outbox`:** propositalmente fora do escopo do Bloco 3C.3; permanece como pendência futura para o Bloco 3E (respeitando canal e consentimento ativo em `patient_consents`).
+- **Modelo de Ameaças e Mitigações:**
+  - *IDOR / Cross-tenant:* `ConfigDict(extra="forbid")` rejeita `clinic_id` no body (`422`); `clinic_id` vem sempre do JWT (`AuthenticatedUser`); `get_tenant_session` aplica `app.clinic_id` + RLS (`404` para IDs externos).
+  - *Escalonamento de privilégio:* `is_walk_in=True` exige `Action.APPOINTMENTS_CREATE_WALK_IN` (`403` sem permissão); `require_active_clinic(allow_suspended=False)` bloqueia clínica suspensa mesmo com token antigo (`403 clinic_suspended`).
+  - *Replay de `Idempotency-Key`:* escopo por `(clinic_id, user_id, route, key_hash)` impede replay entre clínicas ou usuários distintos.
+  - *Exposição de PII:* `AuditService` grava apenas UUIDs, horários e status (sem nome, telefone ou e-mail).
+
 
 

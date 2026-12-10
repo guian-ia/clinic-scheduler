@@ -168,3 +168,14 @@ Este arquivo registra a execução fase a fase de acordo com `docs/SPEC.md` §14
   - `.env.example` (`SEED_PASSWORD=Dev@123456`), `docs/DECISIONS.md` (`ADR-028`) e documentação de execução (`docker compose exec api python -m scripts.seed_dev`).
   - **Nota sobre agendamentos:** não incluídos nesta etapa; serão adicionados após o Bloco 3C.3 utilizando o próprio `BookingService`.
   - **Hardening de testes e clínica suspensa (`ADR-031`):** adicionada trava global `db-test`/`clinic_test` em `tests/conftest.py` + `tests/db_guard.py` (`test_db_guard.py`), codificação `quote(..., safe="")` em `Settings` para caracteres especiais em `POSTGRES_PASSWORD`, e bloqueio de login/refresh/`/auth/me` (`403 clinic_suspended`) para clínicas suspensas (`test_auth_suspended_clinic_integration.py`).
+
+---
+
+## Fase 3 — Backend: Bloco 3C.3.1 (Criação de Agendamentos e Idempotência)
+
+- **Status:** Implementado na branch `phase-3c/3c3-agendamentos` (execução de `ruff`, `mypy --strict` e `pytest` no `api-dev` pendente fora do sandbox).
+- **Entregáveis:**
+  - Migration `0004_idempotency_keys` (tabela `idempotency_keys` com RLS, `FORCE RLS`, grants `app_user`/`app_platform`, expiração 24 h e índice em `expires_at`) + model `IdempotencyKey`.
+  - `BookingRepository` (`app/repositories/bookings.py`), `BookingService` (`app/services/bookings.py`) e `POST /api/v1/appointments` (`app/api/v1/appointments.py`, `router.py`), reutilizando `scheduling_rules.validate_booking_interval`, `build_working_windows_for_day`, `SAVEPOINT` + mapeamento `23P01 -> 409 slot_unavailable`, `Idempotency-Key`, RBAC (`APPOINTMENTS_CREATE` / `APPOINTMENTS_CREATE_WALK_IN`), auditoria sem PII e invalidação de cache via `AvailabilityCache.bump_clinic`.
+  - Documentação de arquitetura e ameaças no `ADR-032` (`docs/DECISIONS.md`), registrando `notification_outbox` como pendência futura (canal e consentimento).
+  - Testes TDD em `tests/unit/test_bloco3c31_idempotency_and_schemas.py` e `tests/integration/test_bloco3c31_booking_create_integration.py`.

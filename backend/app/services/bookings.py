@@ -1,0 +1,324 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from datetime import timedelta
+
+import structlog
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.appointments import (
+    AppointmentSource,
+    AppointmentStatus,
+    PaymentType,
+    ensure_min_booking_notice,
+    ensure_not_in_past,
+    ensure_within_booking_horizon,
+    utc_to_clinic_local,
+)
+from app.core.clock import Clock
+from app.core.errors import (
+    EXCLUSION_VIOLATION,
+    AppError,
+    AuthorizationError,
+    ConflictError,
+    NotFoundError,
+    SlotUnavailableError,
+    extract_pg_sqlstate,
+)
+from app.core.rbac import Action, authorize
+from app.core.tenancy import AuthenticatedUser
+from app.models import Appointment, AppointmentStatusHistory
+from app.repositories.availability import AvailabilityRepository
+from app.repositories.bookings import BookingRepository
+from app.schemas.appointments import AppointmentCreateRequest, AppointmentResponse
+from app.services.audit import AuditService
+from app.services.scheduling_rules import (
+    build_working_windows_for_day,
+    validate_appointment_span,
+    validate_booking_interval,
+)
+
+logger = structlog.get_logger(__name__)
+
+_IDEMPOTENCY_TTL = timedelta(hours=24)
+_CREATE_ROUTE_KEY = "POST:/api/v1/appointments"
+
+
+def _hash_idempotency_key(raw_key: str) -> str:
+    return hashlib.sha256(raw_key.strip().encode("utf-8")).hexdigest()
+
+
+def _hash_create_payload(payload: AppointmentCreateRequest) -> str:
+    canonical = json.dumps(payload.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _extract_constraint_name(exc: IntegrityError) -> str | None:
+    orig = exc.orig
+    diag = getattr(orig, "diag", None)
+    if diag is not None:
+        name = getattr(diag, "constraint_name", None)
+        if isinstance(name, str):
+            return name
+    cause = getattr(orig, "__cause__", None)
+    if cause is not None:
+        name = getattr(cause, "constraint_name", None)
+        if isinstance(name, str):
+            return name
+    return None
+
+
+class BookingService:
+    """Transactional appointment creation, validation, idempotency, and audit service."""
+
+    def __init__(self, *, session: AsyncSession, clock: Clock) -> None:
+        self._session = session
+        self._clock = clock
+        self._avail_repo = AvailabilityRepository(session)
+        self._repo = BookingRepository(session)
+        self._audit = AuditService(session)
+
+    async def create_appointment(
+        self,
+        *,
+        user: AuthenticatedUser,
+        payload: AppointmentCreateRequest,
+        idempotency_key: str | None = None,
+        ip: str | None = None,
+        request_id: str | None = None,
+    ) -> AppointmentResponse:
+        if user.clinic_id is None:
+            raise AuthorizationError("Usuário não está vinculado a uma clínica.")
+        if payload.is_walk_in and not authorize(user, Action.APPOINTMENTS_CREATE_WALK_IN):
+            raise AuthorizationError("Sem permissão para criar atendimento de encaixe (walk-in).")
+
+        clinic_id = user.clinic_id
+        now = self._clock.now()
+        idempotency_row_id: uuid.UUID | None = None
+
+        if idempotency_key is not None and idempotency_key.strip():
+            key_hash = _hash_idempotency_key(idempotency_key)
+            request_hash = _hash_create_payload(payload)
+            await self._repo.delete_expired_idempotency_key(
+                clinic_id=clinic_id,
+                user_id=user.user_id,
+                route=_CREATE_ROUTE_KEY,
+                key_hash=key_hash,
+                now=now,
+            )
+            idempotency_row_id = await self._repo.try_insert_idempotency_key(
+                clinic_id=clinic_id,
+                user_id=user.user_id,
+                route=_CREATE_ROUTE_KEY,
+                key_hash=key_hash,
+                request_hash=request_hash,
+                expires_at=now + _IDEMPOTENCY_TTL,
+            )
+            if idempotency_row_id is None:
+                existing = await self._repo.get_idempotency_key(
+                    clinic_id=clinic_id,
+                    user_id=user.user_id,
+                    route=_CREATE_ROUTE_KEY,
+                    key_hash=key_hash,
+                )
+                if existing is None or existing.appointment_id is None:
+                    raise ConflictError(
+                        "Requisição idêntica em andamento. Tente novamente.",
+                        error_code="idempotency_in_progress",
+                    )
+                if existing.request_hash != request_hash:
+                    raise ConflictError(
+                        "Idempotency-Key já utilizada com parâmetros diferentes.",
+                        error_code="idempotency_conflict",
+                    )
+                replayed = await self._repo.get_appointment_by_id(
+                    clinic_id, existing.appointment_id
+                )
+                if replayed is None:
+                    raise NotFoundError("Agendamento da chave de idempotência não encontrado.")
+                return AppointmentResponse.model_validate(replayed)
+
+        clinic = await self._avail_repo.get_clinic(clinic_id)
+        if clinic is None:
+            raise NotFoundError("Clínica não encontrada.")
+
+        patient = await self._repo.get_active_patient(clinic_id, payload.patient_id)
+        if patient is None:
+            raise NotFoundError("Paciente não encontrado.")
+
+        professional = await self._avail_repo.get_active_professional(
+            clinic_id, payload.professional_id
+        )
+        if professional is None:
+            raise NotFoundError("Profissional não encontrado.")
+
+        service = await self._avail_repo.get_active_service(clinic_id, payload.service_id)
+        if service is None:
+            raise NotFoundError("Serviço não encontrado.")
+
+        if not await self._avail_repo.professional_offers_service(
+            clinic_id, payload.professional_id, payload.service_id
+        ):
+            raise AppError(
+                "Profissional não realiza o serviço selecionado.",
+                status_code=422,
+                error_code="service_not_offered_by_professional",
+                title="Serviço incompatível com o profissional",
+            )
+
+        if payload.room_id is not None:
+            room = await self._repo.get_active_room(clinic_id, payload.room_id)
+            if room is None:
+                raise NotFoundError("Sala não encontrada.")
+
+        if payload.payment_type == PaymentType.CONVENIO and payload.insurance_id is not None:
+            insurance = await self._repo.get_active_insurance(clinic_id, payload.insurance_id)
+            if insurance is None:
+                raise NotFoundError("Convênio não encontrado.")
+
+        starts_at = payload.starts_at
+        ensure_not_in_past(starts_at, clock=self._clock)
+        if not payload.is_walk_in:
+            ensure_min_booking_notice(
+                starts_at,
+                min_notice_minutes=clinic.min_booking_notice_minutes,
+                clock=self._clock,
+            )
+            ensure_within_booking_horizon(
+                starts_at,
+                horizon_days=clinic.booking_horizon_days,
+                clock=self._clock,
+            )
+
+        ends_at = starts_at + timedelta(minutes=service.duration_minutes)
+        occupied_until = ends_at + timedelta(minutes=service.buffer_minutes)
+        validate_appointment_span(starts_at, occupied_until)
+
+        local_day = utc_to_clinic_local(starts_at, clinic.timezone).date()
+        working_hours = await self._avail_repo.list_working_hours(
+            clinic_id, payload.professional_id
+        )
+        weekday_windows = [
+            (wh.start_time, wh.end_time)
+            for wh in working_hours
+            if wh.weekday == local_day.weekday()
+        ]
+        working_windows = build_working_windows_for_day(
+            local_day=local_day,
+            timezone_name=clinic.timezone,
+            weekday_windows=weekday_windows,
+        )
+
+        window_start_utc = starts_at - timedelta(hours=1)
+        window_end_utc = occupied_until + timedelta(hours=1)
+        blocks = await self._avail_repo.list_schedule_blocks(
+            clinic_id=clinic_id,
+            professional_id=payload.professional_id,
+            window_start_utc=window_start_utc,
+            window_end_utc=window_end_utc,
+        )
+        occupied_intervals = await self._avail_repo.list_active_appointment_intervals(
+            clinic_id=clinic_id,
+            professional_id=payload.professional_id,
+            window_start_utc=window_start_utc,
+            window_end_utc=window_end_utc,
+        )
+
+        is_valid, reason = validate_booking_interval(
+            candidate_start=starts_at,
+            duration_minutes=service.duration_minutes,
+            buffer_minutes=service.buffer_minutes,
+            working_windows=working_windows,
+            blocks=blocks,
+            occupied_appointments=occupied_intervals,
+            slot_step_minutes=clinic.slot_step_minutes,
+            mode="walk_in" if payload.is_walk_in else "normal",
+            now=now,
+        )
+        if not is_valid:
+            if reason in ("conflict_with_appointment", "conflict_with_block"):
+                raise SlotUnavailableError(
+                    "Horário indisponível devido a conflito com agenda ou bloqueio."
+                )
+            raise AppError(
+                "Horário fora da grade ou expediente permitido para o profissional.",
+                status_code=422,
+                error_code=reason or "invalid_booking_slot",
+                title="Horário inválido para agendamento",
+            )
+
+        appointment = Appointment(
+            clinic_id=clinic_id,
+            patient_id=payload.patient_id,
+            professional_id=payload.professional_id,
+            service_id=payload.service_id,
+            room_id=payload.room_id,
+            insurance_id=payload.insurance_id,
+            payment_type=payload.payment_type.value,
+            starts_at=starts_at,
+            ends_at=ends_at,
+            occupied_until=occupied_until,
+            status=AppointmentStatus.PENDENTE.value,
+            source=AppointmentSource.STAFF.value,
+            is_walk_in=payload.is_walk_in,
+            created_by=user.user_id,
+        )
+
+        try:
+            async with self._session.begin_nested():
+                self._repo.add_appointment(appointment)
+                await self._session.flush()
+        except IntegrityError as exc:
+            if extract_pg_sqlstate(exc) == EXCLUSION_VIOLATION:
+                logger.warning(
+                    "appointment_exclusion_conflict",
+                    clinic_id=str(clinic_id),
+                    constraint=_extract_constraint_name(exc),
+                )
+                raise SlotUnavailableError(
+                    "Horário indisponível para o profissional ou sala selecionados."
+                ) from exc
+            raise
+
+        self._repo.add_status_history(
+            AppointmentStatusHistory(
+                clinic_id=clinic_id,
+                appointment_id=appointment.id,
+                from_status=None,
+                to_status=AppointmentStatus.PENDENTE.value,
+                changed_by=user.user_id,
+            )
+        )
+        await self._audit.record(
+            clinic_id=clinic_id,
+            actor_user_id=user.user_id,
+            actor_type="user",
+            action="appointment.created",
+            entity="appointment",
+            entity_id=appointment.id,
+            after={
+                "professional_id": str(appointment.professional_id),
+                "service_id": str(appointment.service_id),
+                "room_id": str(appointment.room_id) if appointment.room_id else None,
+                "starts_at": appointment.starts_at.isoformat(),
+                "occupied_until": appointment.occupied_until.isoformat(),
+                "status": appointment.status,
+                "is_walk_in": appointment.is_walk_in,
+            },
+            ip=ip,
+            request_id=request_id,
+        )
+
+        if idempotency_row_id is not None:
+            await self._repo.finalize_idempotency_key(
+                idempotency_id=idempotency_row_id,
+                appointment_id=appointment.id,
+                status_code=201,
+            )
+
+        await self._session.flush()
+        await self._session.refresh(appointment)
+        return AppointmentResponse.model_validate(appointment)

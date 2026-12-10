@@ -53,6 +53,8 @@ class AvailabilityQueryParams(BaseModel):
 class AppointmentCreateRequest(BaseModel):
     """Staff appointment creation payload (§4, §9.3)."""
 
+    model_config = ConfigDict(extra="forbid")
+
     patient_id: uuid.UUID
     professional_id: uuid.UUID
     service_id: uuid.UUID

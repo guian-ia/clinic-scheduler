@@ -13,7 +13,12 @@ from app.models.clinic_structure import (
 from app.models.operations import AuditLog, NotificationOutbox
 from app.models.patients import Patient, PatientConsent
 from app.models.platform import Clinic, Invoice, PaymentWebhookEvent, Plan, Subscription
-from app.models.scheduling import Appointment, AppointmentStatusHistory, Waitlist
+from app.models.scheduling import (
+    Appointment,
+    AppointmentStatusHistory,
+    IdempotencyKey,
+    Waitlist,
+)
 from app.models.users import RefreshToken, User
 
 __all__ = [
@@ -21,6 +26,7 @@ __all__ = [
     "AppointmentStatusHistory",
     "AuditLog",
     "Clinic",
+    "IdempotencyKey",
     "InsurancePlan",
     "Invoice",
     "NotificationOutbox",

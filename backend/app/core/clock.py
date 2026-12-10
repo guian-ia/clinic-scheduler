@@ -39,3 +39,8 @@ _SYSTEM_CLOCK = SystemClock()
 def get_clock() -> Clock:
     """FastAPI dependency returning the active Clock implementation."""
     return _SYSTEM_CLOCK
+
+
+def get_booking_clock() -> Clock:
+    """Dedicated Clock dependency for booking/scheduling rules (isolated from auth JWT clock)."""
+    return _SYSTEM_CLOCK

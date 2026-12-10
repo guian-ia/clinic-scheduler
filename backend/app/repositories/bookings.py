@@ -1,0 +1,152 @@
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+
+from sqlalchemy import delete, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models import (
+    Appointment,
+    AppointmentStatusHistory,
+    IdempotencyKey,
+    InsurancePlan,
+    Patient,
+    Room,
+)
+
+
+class BookingRepository:
+    """Tenant-scoped persistence and idempotency queries for appointment bookings."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def get_active_patient(
+        self,
+        clinic_id: uuid.UUID,
+        patient_id: uuid.UUID,
+    ) -> Patient | None:
+        stmt = select(Patient).where(
+            Patient.clinic_id == clinic_id,
+            Patient.id == patient_id,
+            Patient.anonymized_at.is_(None),
+        )
+        return (await self._session.execute(stmt)).scalar_one_or_none()
+
+    async def get_active_room(
+        self,
+        clinic_id: uuid.UUID,
+        room_id: uuid.UUID,
+    ) -> Room | None:
+        stmt = select(Room).where(
+            Room.clinic_id == clinic_id,
+            Room.id == room_id,
+            Room.active.is_(True),
+        )
+        return (await self._session.execute(stmt)).scalar_one_or_none()
+
+    async def get_active_insurance(
+        self,
+        clinic_id: uuid.UUID,
+        insurance_id: uuid.UUID,
+    ) -> InsurancePlan | None:
+        stmt = select(InsurancePlan).where(
+            InsurancePlan.clinic_id == clinic_id,
+            InsurancePlan.id == insurance_id,
+            InsurancePlan.active.is_(True),
+        )
+        return (await self._session.execute(stmt)).scalar_one_or_none()
+
+    async def get_appointment_by_id(
+        self,
+        clinic_id: uuid.UUID,
+        appointment_id: uuid.UUID,
+    ) -> Appointment | None:
+        stmt = select(Appointment).where(
+            Appointment.clinic_id == clinic_id,
+            Appointment.id == appointment_id,
+        )
+        return (await self._session.execute(stmt)).scalar_one_or_none()
+
+    def add_appointment(self, appointment: Appointment) -> None:
+        self._session.add(appointment)
+
+    def add_status_history(self, history: AppointmentStatusHistory) -> None:
+        self._session.add(history)
+
+    async def delete_expired_idempotency_key(
+        self,
+        *,
+        clinic_id: uuid.UUID,
+        user_id: uuid.UUID,
+        route: str,
+        key_hash: str,
+        now: datetime,
+    ) -> None:
+        stmt = delete(IdempotencyKey).where(
+            IdempotencyKey.clinic_id == clinic_id,
+            IdempotencyKey.user_id == user_id,
+            IdempotencyKey.route == route,
+            IdempotencyKey.key_hash == key_hash,
+            IdempotencyKey.expires_at <= now,
+        )
+        await self._session.execute(stmt)
+
+    async def try_insert_idempotency_key(
+        self,
+        *,
+        clinic_id: uuid.UUID,
+        user_id: uuid.UUID,
+        route: str,
+        key_hash: str,
+        request_hash: str,
+        expires_at: datetime,
+    ) -> uuid.UUID | None:
+        stmt = (
+            pg_insert(IdempotencyKey)
+            .values(
+                clinic_id=clinic_id,
+                user_id=user_id,
+                route=route,
+                key_hash=key_hash,
+                request_hash=request_hash,
+                expires_at=expires_at,
+            )
+            .on_conflict_do_nothing(
+                index_elements=["clinic_id", "user_id", "route", "key_hash"]
+            )
+            .returning(IdempotencyKey.id)
+        )
+        return (await self._session.execute(stmt)).scalar_one_or_none()
+
+    async def get_idempotency_key(
+        self,
+        *,
+        clinic_id: uuid.UUID,
+        user_id: uuid.UUID,
+        route: str,
+        key_hash: str,
+    ) -> IdempotencyKey | None:
+        stmt = select(IdempotencyKey).where(
+            IdempotencyKey.clinic_id == clinic_id,
+            IdempotencyKey.user_id == user_id,
+            IdempotencyKey.route == route,
+            IdempotencyKey.key_hash == key_hash,
+        )
+        return (await self._session.execute(stmt)).scalar_one_or_none()
+
+    async def finalize_idempotency_key(
+        self,
+        *,
+        idempotency_id: uuid.UUID,
+        appointment_id: uuid.UUID,
+        status_code: int,
+    ) -> None:
+        stmt = (
+            update(IdempotencyKey)
+            .where(IdempotencyKey.id == idempotency_id)
+            .values(appointment_id=appointment_id, status_code=status_code)
+        )
+        await self._session.execute(stmt)

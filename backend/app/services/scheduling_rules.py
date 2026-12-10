@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Literal
+
+from app.core.appointments import local_wall_time_to_utc
 
 TimeWindow = tuple[datetime, datetime]
 BusyInterval = tuple[datetime, datetime]
@@ -134,3 +136,31 @@ def generate_grid_slots_for_window(
         k += 1
 
     return slots
+
+
+def build_working_windows_for_day(
+    *,
+    local_day: date,
+    timezone_name: str,
+    weekday_windows: Sequence[tuple[time, time]],
+) -> list[TimeWindow]:
+    """Convert a professional's local working windows for `local_day` into UTC [start, end)."""
+    windows: list[TimeWindow] = []
+    for start_t, end_t in weekday_windows:
+        utc_start = local_wall_time_to_utc(
+            local_day,
+            start_t,
+            timezone_name,
+            fold=0,
+            nonexistent_policy="shift_forward",
+        )
+        utc_end = local_wall_time_to_utc(
+            local_day,
+            end_t,
+            timezone_name,
+            fold=1,
+            nonexistent_policy="shift_forward",
+        )
+        if utc_end > utc_start:
+            windows.append((utc_start, utc_end))
+    return windows
