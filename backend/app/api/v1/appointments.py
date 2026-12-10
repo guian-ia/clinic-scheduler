@@ -1,17 +1,28 @@
 from __future__ import annotations
 
+import uuid
+from datetime import date
 from typing import Annotated
 
 import redis.asyncio as aioredis
-from fastapi import APIRouter, Depends, Header, Request, status
+from fastapi import APIRouter, Depends, Header, Query, Request, status
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_client_ip, get_tenant_session, require_clinic_permission
+from app.core.appointments import AppointmentStatus
 from app.core.clock import Clock, get_booking_clock
-from app.core.errors import AuthorizationError, ProblemDetail
+from app.core.errors import AppError, AuthorizationError, ProblemDetail
 from app.core.rbac import Action
 from app.core.tenancy import AuthenticatedUser
-from app.schemas.appointments import AppointmentCreateRequest, AppointmentResponse
+from app.schemas.appointments import (
+    AppointmentCreateRequest,
+    AppointmentDetailResponse,
+    AppointmentListQuery,
+    AppointmentReadResponse,
+    AppointmentResponse,
+)
+from app.schemas.common import PaginatedResponse
 from app.services.availability import AvailabilityCache
 from app.services.bookings import BookingService
 
@@ -66,3 +77,80 @@ async def create_appointment(
     await session.commit()
     await AvailabilityCache(_redis_from_request(request)).bump_clinic(user.clinic_id)
     return result
+
+
+@router.get(
+    "",
+    response_model=PaginatedResponse[AppointmentReadResponse],
+    responses={
+        403: {"model": ProblemDetail, "description": "Sem permissão ou clínica suspensa"},
+        422: {"model": ProblemDetail, "description": "Parâmetros de filtro inválidos"},
+    },
+    summary="Listar agendamentos da clínica",
+)
+async def list_appointments(
+    user: Annotated[
+        AuthenticatedUser,
+        Depends(require_clinic_permission(Action.APPOINTMENTS_READ_OWN)),
+    ],
+    session: Annotated[AsyncSession, Depends(get_tenant_session)],
+    clock: Annotated[Clock, Depends(get_booking_clock)],
+    date_from: Annotated[date | None, Query(alias="from")] = None,
+    date_to: Annotated[date | None, Query(alias="to")] = None,
+    professional_id: uuid.UUID | None = None,
+    patient_id: uuid.UUID | None = None,
+    status_filter: Annotated[AppointmentStatus | None, Query(alias="status")] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> PaginatedResponse[AppointmentReadResponse]:
+    if user.clinic_id is None:
+        raise AuthorizationError("Usuário não está vinculado a uma clínica.")
+    try:
+        query = AppointmentListQuery(
+            date_from=date_from,
+            date_to=date_to,
+            professional_id=professional_id,
+            patient_id=patient_id,
+            status=status_filter,
+            limit=limit,
+            offset=offset,
+        )
+    except ValidationError as exc:
+        raise AppError(
+            str(exc.errors()[0].get("msg", "Parâmetros de consulta inválidos.")),
+            status_code=422,
+            error_code="invalid_date_range",
+            title="Parâmetros inválidos",
+        ) from exc
+
+    items, total = await BookingService(session=session, clock=clock).list_appointments(
+        user=user,
+        query=query,
+    )
+    return PaginatedResponse(items=items, total=total, limit=limit, offset=offset)
+
+
+@router.get(
+    "/{appointment_id}",
+    response_model=AppointmentDetailResponse,
+    responses={
+        403: {"model": ProblemDetail, "description": "Sem permissão ou clínica suspensa"},
+        404: {"model": ProblemDetail, "description": "Agendamento não encontrado"},
+    },
+    summary="Detalhar agendamento clínico",
+)
+async def get_appointment(
+    appointment_id: uuid.UUID,
+    user: Annotated[
+        AuthenticatedUser,
+        Depends(require_clinic_permission(Action.APPOINTMENTS_READ_OWN)),
+    ],
+    session: Annotated[AsyncSession, Depends(get_tenant_session)],
+    clock: Annotated[Clock, Depends(get_booking_clock)],
+) -> AppointmentDetailResponse:
+    if user.clinic_id is None:
+        raise AuthorizationError("Usuário não está vinculado a uma clínica.")
+    return await BookingService(session=session, clock=clock).get_appointment(
+        user=user,
+        appointment_id=appointment_id,
+    )

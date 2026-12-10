@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 
 import structlog
 from sqlalchemy.exc import IntegrityError
@@ -16,6 +16,7 @@ from app.core.appointments import (
     ensure_min_booking_notice,
     ensure_not_in_past,
     ensure_within_booking_horizon,
+    local_wall_time_to_utc,
     utc_to_clinic_local,
 )
 from app.core.clock import Clock
@@ -28,12 +29,20 @@ from app.core.errors import (
     SlotUnavailableError,
     extract_pg_sqlstate,
 )
-from app.core.rbac import Action, authorize
+from app.core.rbac import Action, Role, authorize, belongs_to_professional
 from app.core.tenancy import AuthenticatedUser
-from app.models import Appointment, AppointmentStatusHistory
+from app.models import Appointment, AppointmentStatusHistory, Patient
 from app.repositories.availability import AvailabilityRepository
 from app.repositories.bookings import BookingRepository
-from app.schemas.appointments import AppointmentCreateRequest, AppointmentResponse
+from app.schemas.appointments import (
+    AppointmentCreateRequest,
+    AppointmentDetailResponse,
+    AppointmentListQuery,
+    AppointmentPatientSummary,
+    AppointmentReadResponse,
+    AppointmentResponse,
+    AppointmentStatusHistoryResponse,
+)
 from app.services.audit import AuditService
 from app.services.scheduling_rules import (
     build_working_windows_for_day,
@@ -322,3 +331,128 @@ class BookingService:
         await self._session.flush()
         await self._session.refresh(appointment)
         return AppointmentResponse.model_validate(appointment)
+
+    @staticmethod
+    def _build_patient_summary(
+        patient: Patient,
+        *,
+        include_contact: bool,
+    ) -> AppointmentPatientSummary:
+        return AppointmentPatientSummary(
+            id=patient.id,
+            full_name=patient.full_name,
+            phone_e164=patient.phone_e164 if include_contact else None,
+            email=patient.email if include_contact else None,
+        )
+
+    @classmethod
+    def _build_read_response(
+        cls,
+        appointment: Appointment,
+        patient: Patient,
+        *,
+        include_contact: bool,
+    ) -> AppointmentReadResponse:
+        base = AppointmentResponse.model_validate(appointment)
+        return AppointmentReadResponse(
+            **base.model_dump(),
+            patient=cls._build_patient_summary(patient, include_contact=include_contact),
+        )
+
+    async def list_appointments(
+        self,
+        *,
+        user: AuthenticatedUser,
+        query: AppointmentListQuery,
+    ) -> tuple[list[AppointmentReadResponse], int]:
+        if user.clinic_id is None:
+            raise AuthorizationError("Usuário não está vinculado a uma clínica.")
+
+        clinic_id = user.clinic_id
+        effective_prof_id = query.professional_id
+
+        if user.role == Role.PROFESSIONAL:
+            if not authorize(user, Action.APPOINTMENTS_READ_OWN):
+                raise AuthorizationError("Sem permissão para consultar agendamentos.")
+            if user.professional_id is None:
+                return [], 0
+            effective_prof_id = user.professional_id
+        elif not authorize(user, Action.APPOINTMENTS_READ_ALL):
+            raise AuthorizationError("Sem permissão para listar agendamentos da clínica.")
+
+        start_utc: datetime | None = None
+        end_utc: datetime | None = None
+        if query.date_from is not None or query.date_to is not None:
+            clinic = await self._avail_repo.get_clinic(clinic_id)
+            if clinic is None:
+                raise NotFoundError("Clínica não encontrada.")
+            if query.date_from is not None:
+                start_utc = local_wall_time_to_utc(
+                    query.date_from,
+                    time(0, 0),
+                    clinic.timezone,
+                    fold=0,
+                    nonexistent_policy="shift_forward",
+                )
+            if query.date_to is not None:
+                end_utc = local_wall_time_to_utc(
+                    query.date_to + timedelta(days=1),
+                    time(0, 0),
+                    clinic.timezone,
+                    fold=1,
+                    nonexistent_policy="shift_forward",
+                )
+
+        rows, total = await self._repo.list_appointments_with_patient(
+            clinic_id=clinic_id,
+            start_utc=start_utc,
+            end_utc=end_utc,
+            professional_id=effective_prof_id,
+            patient_id=query.patient_id,
+            status=query.status.value if query.status is not None else None,
+            limit=query.limit,
+            offset=query.offset,
+        )
+        include_contact = authorize(user, Action.PATIENTS_CONTACT_VIEW)
+        items = [
+            self._build_read_response(appt, patient, include_contact=include_contact)
+            for appt, patient in rows
+        ]
+        return items, total
+
+    async def get_appointment(
+        self,
+        *,
+        user: AuthenticatedUser,
+        appointment_id: uuid.UUID,
+    ) -> AppointmentDetailResponse:
+        if user.clinic_id is None:
+            raise AuthorizationError("Usuário não está vinculado a uma clínica.")
+
+        clinic_id = user.clinic_id
+        if user.role == Role.PROFESSIONAL:
+            if not authorize(user, Action.APPOINTMENTS_READ_OWN):
+                raise AuthorizationError("Sem permissão para consultar agendamentos.")
+        elif not authorize(user, Action.APPOINTMENTS_READ_ALL):
+            raise AuthorizationError("Sem permissão para consultar agendamentos.")
+
+        row = await self._repo.get_appointment_detail_with_patient(clinic_id, appointment_id)
+        if row is None:
+            raise NotFoundError("Agendamento não encontrado.")
+        appt, patient = row
+
+        if user.role == Role.PROFESSIONAL and not belongs_to_professional(
+            user, appt.professional_id
+        ):
+            raise NotFoundError("Agendamento não encontrado.")
+
+        include_contact = authorize(user, Action.PATIENTS_CONTACT_VIEW)
+        base_read = self._build_read_response(appt, patient, include_contact=include_contact)
+        ordered_history = sorted(appt.status_history, key=lambda h: (h.changed_at, h.id))
+        return AppointmentDetailResponse(
+            **base_read.model_dump(),
+            status_history=[
+                AppointmentStatusHistoryResponse.model_validate(item)
+                for item in ordered_history
+            ],
+        )

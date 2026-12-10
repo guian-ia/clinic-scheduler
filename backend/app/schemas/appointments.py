@@ -167,7 +167,49 @@ class AppointmentResponse(BaseModel):
     updated_at: datetime
 
 
-class AppointmentDetailResponse(AppointmentResponse):
+class AppointmentPatientSummary(BaseModel):
+    """Sanitized patient summary for appointment reads (contact omitted without permission)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: uuid.UUID
+    full_name: str
+    phone_e164: str | None = None
+    email: str | None = None
+
+
+class AppointmentReadResponse(AppointmentResponse):
+    """Appointment read representation with scoped patient summary."""
+
+    model_config = ConfigDict(from_attributes=True, extra="forbid")
+
+    patient: AppointmentPatientSummary
+
+
+class AppointmentDetailResponse(AppointmentReadResponse):
     """Detailed appointment representation including status history."""
 
     status_history: list[AppointmentStatusHistoryResponse] = Field(default_factory=list)
+
+
+class AppointmentListQuery(BaseModel):
+    """Validated query parameters for appointment listing."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    date_from: date | None = None
+    date_to: date | None = None
+    professional_id: uuid.UUID | None = None
+    patient_id: uuid.UUID | None = None
+    status: AppointmentStatus | None = None
+    limit: int = Field(default=20, ge=1, le=100)
+    offset: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def _validate_date_range(self) -> AppointmentListQuery:
+        if self.date_from is not None and self.date_to is not None:
+            if self.date_to < self.date_from:
+                raise ValueError("Parâmetro 'to' deve ser igual ou posterior a 'from'.")
+            if (self.date_to - self.date_from).days > 366:
+                raise ValueError("Intervalo máximo de consulta é de 366 dias.")
+        return self

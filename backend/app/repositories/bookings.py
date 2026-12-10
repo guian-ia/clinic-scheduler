@@ -3,9 +3,10 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.models import (
     Appointment,
@@ -150,3 +151,65 @@ class BookingRepository:
             .values(appointment_id=appointment_id, status_code=status_code)
         )
         await self._session.execute(stmt)
+
+    async def list_appointments_with_patient(
+        self,
+        *,
+        clinic_id: uuid.UUID,
+        start_utc: datetime | None = None,
+        end_utc: datetime | None = None,
+        professional_id: uuid.UUID | None = None,
+        patient_id: uuid.UUID | None = None,
+        status: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[tuple[Appointment, Patient]], int]:
+        conditions = [Appointment.clinic_id == clinic_id]
+        if start_utc is not None:
+            conditions.append(Appointment.starts_at >= start_utc)
+        if end_utc is not None:
+            conditions.append(Appointment.starts_at < end_utc)
+        if professional_id is not None:
+            conditions.append(Appointment.professional_id == professional_id)
+        if patient_id is not None:
+            conditions.append(Appointment.patient_id == patient_id)
+        if status is not None:
+            conditions.append(Appointment.status == status)
+
+        total = int(
+            (
+                await self._session.execute(
+                    select(func.count()).select_from(Appointment).where(*conditions)
+                )
+            ).scalar_one()
+        )
+
+        stmt = (
+            select(Appointment, Patient)
+            .join(Patient, Patient.id == Appointment.patient_id)
+            .where(*conditions)
+            .order_by(Appointment.starts_at.asc(), Appointment.id.asc())
+            .limit(limit)
+            .offset(offset)
+        )
+        rows = [(row[0], row[1]) for row in (await self._session.execute(stmt)).all()]
+        return rows, total
+
+    async def get_appointment_detail_with_patient(
+        self,
+        clinic_id: uuid.UUID,
+        appointment_id: uuid.UUID,
+    ) -> tuple[Appointment, Patient] | None:
+        stmt = (
+            select(Appointment, Patient)
+            .join(Patient, Patient.id == Appointment.patient_id)
+            .options(selectinload(Appointment.status_history))
+            .where(
+                Appointment.clinic_id == clinic_id,
+                Appointment.id == appointment_id,
+            )
+        )
+        row = (await self._session.execute(stmt)).one_or_none()
+        if row is None:
+            return None
+        return row[0], row[1]

@@ -179,3 +179,14 @@ Este arquivo registra a execução fase a fase de acordo com `docs/SPEC.md` §14
   - `BookingRepository` (`app/repositories/bookings.py`), `BookingService` (`app/services/bookings.py`) e `POST /api/v1/appointments` (`app/api/v1/appointments.py`, `router.py`), reutilizando `scheduling_rules.validate_booking_interval`, `build_working_windows_for_day`, `SAVEPOINT` + mapeamento `23P01 -> 409 slot_unavailable`, `Idempotency-Key`, RBAC (`APPOINTMENTS_CREATE` / `APPOINTMENTS_CREATE_WALK_IN`), auditoria sem PII e invalidação de cache via `AvailabilityCache.bump_clinic`.
   - Documentação de arquitetura e ameaças no `ADR-032` (`docs/DECISIONS.md`), registrando `notification_outbox` como pendência futura (canal e consentimento).
   - Testes TDD em `tests/unit/test_bloco3c31_idempotency_and_schemas.py` e `tests/integration/test_bloco3c31_booking_create_integration.py`.
+
+---
+
+## Fase 3 — Backend: Bloco 3C.3.2 (Consulta e Listagem de Agendamentos)
+
+- **Status:** Implementado na branch `phase-3c/3c3-agendamentos` (execução de `ruff`, `mypy --strict` e `pytest` no `api-dev` pendente fora do sandbox).
+- **Entregáveis:**
+  - `GET /api/v1/appointments` e `GET /api/v1/appointments/{id}` (`app/api/v1/appointments.py`, `app/services/bookings.py`, `app/repositories/bookings.py`, `app/schemas/appointments.py`).
+  - Filtros (`from`/`to` convertidos no fuso da clínica via `local_wall_time_to_utc`, `professional_id`, `patient_id`, `status`), validação `<= 366` dias (`422 invalid_date_range`), paginação estável (`starts_at ASC, id ASC`, `limit` 1..100, `offset`, `total`), `JOIN Patient` + `selectinload(status_history)` sem N+1.
+  - Escopo RBAC (`APPOINTMENTS_READ_OWN` para `professional` forçando `professional_id` do token e retornando `404` para consultas de colegas; `PATIENTS_CONTACT_VIEW` controlando `phone_e164`/`email`) e bloqueio de clínica suspensa (`require_active_clinic(allow_suspended=False)`).
+  - Testes TDD em `tests/unit/test_bloco3c32_list_schemas.py` e `tests/integration/test_bloco3c32_booking_read_integration.py`.
