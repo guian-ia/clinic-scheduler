@@ -41,7 +41,15 @@ class SecurityHeadersMiddleware:
                             b"default-src 'none'; frame-ancestors 'none'",
                         )
                     )
-                if path.startswith("/api/") and not path.startswith("/api/v1/public/"):
+                is_sensitive_public = path.startswith(
+                    "/api/v1/public/appointments/"
+                ) or (
+                    path.startswith("/api/v1/public/clinics/")
+                    and (path.endswith("/otp") or path.endswith("/availability"))
+                )
+                if (
+                    path.startswith("/api/") and not path.startswith("/api/v1/public/")
+                ) or is_sensitive_public:
                     defaults.append((b"cache-control", b"no-store"))
 
                 for key, val in defaults:

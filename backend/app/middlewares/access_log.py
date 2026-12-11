@@ -1,11 +1,23 @@
 from __future__ import annotations
 
+import re
 import time
 
 import structlog
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 logger = structlog.get_logger("app.access")
+
+_PUBLIC_APPT_TOKEN_RE = re.compile(r"^(/api/v1/public/appointments/)([^/]+)(/.*)?$")
+
+
+def redact_public_path(path: str) -> str:
+    """Mask sensitive public appointment tokens in HTTP access logs."""
+    match = _PUBLIC_APPT_TOKEN_RE.match(path)
+    if match is None:
+        return path
+    prefix, _token, suffix = match.groups()
+    return f"{prefix}<redacted>{suffix or ''}"
 
 
 class AccessLogMiddleware:
@@ -32,7 +44,7 @@ class AccessLogMiddleware:
             await self.app(scope, receive, send_wrapper)
         finally:
             duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
-            path = str(scope.get("path", ""))
+            path = redact_public_path(str(scope.get("path", "")))
             method = str(scope.get("method", ""))
             client = scope.get("client")
             client_ip = client[0] if isinstance(client, tuple) and len(client) >= 1 else None
