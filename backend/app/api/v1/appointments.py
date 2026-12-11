@@ -21,6 +21,7 @@ from app.schemas.appointments import (
     AppointmentDetailResponse,
     AppointmentListQuery,
     AppointmentReadResponse,
+    AppointmentRescheduleRequest,
     AppointmentResponse,
     AppointmentStatusUpdateRequest,
 )
@@ -241,4 +242,44 @@ async def cancel_appointment(
         await AvailabilityCache(_redis_from_request(request)).bump_professional(
             user.clinic_id, result.professional_id
         )
+    return result
+
+
+@router.post(
+    "/{appointment_id}/reschedule",
+    response_model=AppointmentResponse,
+    responses={
+        403: {"model": ProblemDetail, "description": "Sem permissão ou clínica suspensa"},
+        404: {"model": ProblemDetail, "description": "Agendamento ou sala não encontrada"},
+        409: {"model": ProblemDetail, "description": "Conflito de horário ou bloqueio"},
+        422: {"model": ProblemDetail, "description": "Regra de reagendamento violada"},
+    },
+    summary="Reagendar consulta",
+)
+async def reschedule_appointment(
+    appointment_id: uuid.UUID,
+    payload: AppointmentRescheduleRequest,
+    request: Request,
+    user: Annotated[
+        AuthenticatedUser,
+        Depends(require_clinic_permission(Action.APPOINTMENTS_RESCHEDULE)),
+    ],
+    session: Annotated[AsyncSession, Depends(get_tenant_session)],
+    clock: Annotated[Clock, Depends(get_booking_clock)],
+    client_ip: Annotated[str, Depends(get_client_ip)],
+) -> AppointmentResponse:
+    if user.clinic_id is None:
+        raise AuthorizationError("Usuário não está vinculado a uma clínica.")
+    request_id = getattr(request.state, "request_id", None)
+    result = await BookingService(session=session, clock=clock).reschedule_appointment(
+        user=user,
+        appointment_id=appointment_id,
+        payload=payload,
+        ip=client_ip,
+        request_id=str(request_id) if request_id is not None else None,
+    )
+    await session.commit()
+    await AvailabilityCache(_redis_from_request(request)).bump_professional(
+        user.clinic_id, result.professional_id
+    )
     return result

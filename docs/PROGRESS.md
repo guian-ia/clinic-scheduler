@@ -204,3 +204,16 @@ Este arquivo registra a execução fase a fase de acordo com `docs/SPEC.md` §14
   - `ConfigDict(extra="forbid")` em `AppointmentCancelRequest` e `AppointmentStatusUpdateRequest`.
   - Testes TDD em `tests/unit/test_bloco3c33_status_and_cancel.py` e `tests/integration/test_bloco3c33_booking_status_integration.py`.
 - **Próximo passo autorizado (mediante aprovação):** Bloco 3C.3.4 (`POST /api/v1/appointments/{id}/reschedule`).
+
+---
+
+## Fase 3 — Backend: Bloco 3C.3.4 (Reagendamento de Consultas)
+
+- **Status:** Concluído e validado na branch `phase-3c/3c3-agendamentos`.
+- **Entregáveis:**
+  - `POST /api/v1/appointments/{appointment_id}/reschedule` (`app/api/v1/appointments.py`) protegido por `require_clinic_permission(Action.APPOINTMENTS_RESCHEDULE)` (`clinic_admin` e `receptionist`; `professional` bloqueado com `403`, clínica suspensa bloqueada com `403 clinic_suspended`).
+  - `AppointmentRescheduleRequest` (`app/schemas/appointments.py`) com `ConfigDict(extra="forbid")`, normalização UTC de `starts_at` e limpeza de `reason`.
+  - `AvailabilityRepository.list_active_appointment_intervals` (`app/repositories/availability.py`) com `exclude_appointment_id` para permitir reagendamento sobrepondo o próprio intervalo anterior sem conflito falso.
+  - `BookingService.reschedule_appointment` e helper compartilhado `_validate_slot_for_professional` (`app/services/bookings.py`): `SELECT ... FOR UPDATE`, `ensure_reschedulable_status`, validação de passado/antecedência/horizonte/expediente/bloqueios/conflitos, atualização atômica sob `SAVEPOINT` (`23P01` -> `409 slot_unavailable`), incremento de `reschedule_count`, registro em `appointment_status_history` e `audit_logs` sem PII, e `AvailabilityCache.bump_professional` pós-commit.
+  - Testes TDD em `tests/unit/test_bloco3c34_reschedule_schemas.py` e `tests/integration/test_bloco3c34_booking_reschedule_integration.py`.
+- **Fechamento:** validação aprovada em `api-dev` (Ruff limpo, Mypy strict em 83 arquivos, 18 testes específicos aprovados, 250/250 na suíte completa com 89% de cobertura, `git diff --check` limpo).

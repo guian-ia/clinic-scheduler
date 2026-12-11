@@ -17,6 +17,7 @@ from app.core.appointments import (
     authorize_status_transition,
     ensure_min_booking_notice,
     ensure_not_in_past,
+    ensure_reschedulable_status,
     ensure_within_booking_horizon,
     local_wall_time_to_utc,
     utc_to_clinic_local,
@@ -42,6 +43,7 @@ from app.schemas.appointments import (
     AppointmentListQuery,
     AppointmentPatientSummary,
     AppointmentReadResponse,
+    AppointmentRescheduleRequest,
     AppointmentResponse,
     AppointmentStatusHistoryResponse,
 )
@@ -190,76 +192,19 @@ class BookingService:
             if insurance is None:
                 raise NotFoundError("Convênio não encontrado.")
 
-        starts_at = payload.starts_at
-        ensure_not_in_past(starts_at, clock=self._clock)
-        if not payload.is_walk_in:
-            ensure_min_booking_notice(
-                starts_at,
-                min_notice_minutes=clinic.min_booking_notice_minutes,
-                clock=self._clock,
-            )
-            ensure_within_booking_horizon(
-                starts_at,
-                horizon_days=clinic.booking_horizon_days,
-                clock=self._clock,
-            )
-
-        ends_at = starts_at + timedelta(minutes=service.duration_minutes)
-        occupied_until = ends_at + timedelta(minutes=service.buffer_minutes)
-        validate_appointment_span(starts_at, occupied_until)
-
-        local_day = utc_to_clinic_local(starts_at, clinic.timezone).date()
-        working_hours = await self._avail_repo.list_working_hours(
-            clinic_id, payload.professional_id
-        )
-        weekday_windows = [
-            (wh.start_time, wh.end_time)
-            for wh in working_hours
-            if wh.weekday == local_day.weekday()
-        ]
-        working_windows = build_working_windows_for_day(
-            local_day=local_day,
-            timezone_name=clinic.timezone,
-            weekday_windows=weekday_windows,
-        )
-
-        window_start_utc = starts_at - timedelta(hours=1)
-        window_end_utc = occupied_until + timedelta(hours=1)
-        blocks = await self._avail_repo.list_schedule_blocks(
+        ends_at, occupied_until = await self._validate_slot_for_professional(
             clinic_id=clinic_id,
             professional_id=payload.professional_id,
-            window_start_utc=window_start_utc,
-            window_end_utc=window_end_utc,
-        )
-        occupied_intervals = await self._avail_repo.list_active_appointment_intervals(
-            clinic_id=clinic_id,
-            professional_id=payload.professional_id,
-            window_start_utc=window_start_utc,
-            window_end_utc=window_end_utc,
-        )
-
-        is_valid, reason = validate_booking_interval(
-            candidate_start=starts_at,
+            clinic_timezone=clinic.timezone,
+            slot_step_minutes=clinic.slot_step_minutes,
+            min_booking_notice_minutes=clinic.min_booking_notice_minutes,
+            booking_horizon_days=clinic.booking_horizon_days,
             duration_minutes=service.duration_minutes,
             buffer_minutes=service.buffer_minutes,
-            working_windows=working_windows,
-            blocks=blocks,
-            occupied_appointments=occupied_intervals,
-            slot_step_minutes=clinic.slot_step_minutes,
-            mode="walk_in" if payload.is_walk_in else "normal",
+            starts_at=payload.starts_at,
+            is_walk_in=payload.is_walk_in,
             now=now,
         )
-        if not is_valid:
-            if reason in ("conflict_with_appointment", "conflict_with_block"):
-                raise SlotUnavailableError(
-                    "Horário indisponível devido a conflito com agenda ou bloqueio."
-                )
-            raise AppError(
-                "Horário fora da grade ou expediente permitido para o profissional.",
-                status_code=422,
-                error_code=reason or "invalid_booking_slot",
-                title="Horário inválido para agendamento",
-            )
 
         appointment = Appointment(
             clinic_id=clinic_id,
@@ -269,7 +214,7 @@ class BookingService:
             room_id=payload.room_id,
             insurance_id=payload.insurance_id,
             payment_type=payload.payment_type.value,
-            starts_at=starts_at,
+            starts_at=payload.starts_at,
             ends_at=ends_at,
             occupied_until=occupied_until,
             status=AppointmentStatus.PENDENTE.value,
@@ -536,3 +481,209 @@ class BookingService:
         await self._session.flush()
         await self._session.refresh(appt)
         return AppointmentResponse.model_validate(appt), target in SLOT_RELEASING_STATUSES
+
+    async def _validate_slot_for_professional(
+        self,
+        *,
+        clinic_id: uuid.UUID,
+        professional_id: uuid.UUID,
+        clinic_timezone: str,
+        slot_step_minutes: int,
+        min_booking_notice_minutes: int,
+        booking_horizon_days: int,
+        duration_minutes: int,
+        buffer_minutes: int,
+        starts_at: datetime,
+        is_walk_in: bool,
+        now: datetime,
+        exclude_appointment_id: uuid.UUID | None = None,
+    ) -> tuple[datetime, datetime]:
+        """Validate time, notice, horizon, working hours, blocks, and conflicts."""
+        ensure_not_in_past(starts_at, clock=self._clock)
+        if not is_walk_in:
+            ensure_min_booking_notice(
+                starts_at,
+                min_notice_minutes=min_booking_notice_minutes,
+                clock=self._clock,
+            )
+            ensure_within_booking_horizon(
+                starts_at,
+                horizon_days=booking_horizon_days,
+                clock=self._clock,
+            )
+
+        ends_at = starts_at + timedelta(minutes=duration_minutes)
+        occupied_until = ends_at + timedelta(minutes=buffer_minutes)
+        validate_appointment_span(starts_at, occupied_until)
+
+        local_day = utc_to_clinic_local(starts_at, clinic_timezone).date()
+        working_hours = await self._avail_repo.list_working_hours(clinic_id, professional_id)
+        weekday_windows = [
+            (wh.start_time, wh.end_time)
+            for wh in working_hours
+            if wh.weekday == local_day.weekday()
+        ]
+        working_windows = build_working_windows_for_day(
+            local_day=local_day,
+            timezone_name=clinic_timezone,
+            weekday_windows=weekday_windows,
+        )
+
+        window_start_utc = starts_at - timedelta(hours=1)
+        window_end_utc = occupied_until + timedelta(hours=1)
+        blocks = await self._avail_repo.list_schedule_blocks(
+            clinic_id=clinic_id,
+            professional_id=professional_id,
+            window_start_utc=window_start_utc,
+            window_end_utc=window_end_utc,
+        )
+        occupied_intervals = await self._avail_repo.list_active_appointment_intervals(
+            clinic_id=clinic_id,
+            professional_id=professional_id,
+            window_start_utc=window_start_utc,
+            window_end_utc=window_end_utc,
+            exclude_appointment_id=exclude_appointment_id,
+        )
+
+        is_valid, reason = validate_booking_interval(
+            candidate_start=starts_at,
+            duration_minutes=duration_minutes,
+            buffer_minutes=buffer_minutes,
+            working_windows=working_windows,
+            blocks=blocks,
+            occupied_appointments=occupied_intervals,
+            slot_step_minutes=slot_step_minutes,
+            mode="walk_in" if is_walk_in else "normal",
+            now=now,
+        )
+        if not is_valid:
+            if reason in ("conflict_with_appointment", "conflict_with_block"):
+                raise SlotUnavailableError(
+                    "Horário indisponível devido a conflito com agenda ou bloqueio."
+                )
+            raise AppError(
+                "Horário fora da grade ou expediente permitido para o profissional.",
+                status_code=422,
+                error_code=reason or "invalid_booking_slot",
+                title="Horário inválido para agendamento",
+            )
+        return ends_at, occupied_until
+
+    async def reschedule_appointment(
+        self,
+        *,
+        user: AuthenticatedUser,
+        appointment_id: uuid.UUID,
+        payload: AppointmentRescheduleRequest,
+        ip: str | None = None,
+        request_id: str | None = None,
+    ) -> AppointmentResponse:
+        """Atomically reschedule an appointment using FOR UPDATE and SAVEPOINT."""
+        if user.clinic_id is None:
+            raise AuthorizationError("Usuário não está vinculado a uma clínica.")
+
+        clinic_id = user.clinic_id
+        appt = await self._repo.get_appointment_for_update(clinic_id, appointment_id)
+        if appt is None:
+            raise NotFoundError("Agendamento não encontrado.")
+
+        ensure_reschedulable_status(appt.status)
+
+        clinic = await self._avail_repo.get_clinic(clinic_id)
+        if clinic is None:
+            raise NotFoundError("Clínica não encontrada.")
+
+        professional = await self._avail_repo.get_active_professional(
+            clinic_id, appt.professional_id
+        )
+        if professional is None:
+            raise NotFoundError("Profissional não encontrado.")
+
+        service = await self._avail_repo.get_active_service(clinic_id, appt.service_id)
+        if service is None:
+            raise NotFoundError("Serviço não encontrado.")
+
+        if payload.room_id is not None:
+            room = await self._repo.get_active_room(clinic_id, payload.room_id)
+            if room is None:
+                raise NotFoundError("Sala não encontrada.")
+
+        now = self._clock.now()
+        ends_at, occupied_until = await self._validate_slot_for_professional(
+            clinic_id=clinic_id,
+            professional_id=appt.professional_id,
+            clinic_timezone=clinic.timezone,
+            slot_step_minutes=clinic.slot_step_minutes,
+            min_booking_notice_minutes=clinic.min_booking_notice_minutes,
+            booking_horizon_days=clinic.booking_horizon_days,
+            duration_minutes=service.duration_minutes,
+            buffer_minutes=service.buffer_minutes,
+            starts_at=payload.starts_at,
+            is_walk_in=appt.is_walk_in,
+            now=now,
+            exclude_appointment_id=appt.id,
+        )
+
+        before_snapshot = {
+            "starts_at": appt.starts_at.isoformat(),
+            "ends_at": appt.ends_at.isoformat(),
+            "occupied_until": appt.occupied_until.isoformat(),
+            "room_id": str(appt.room_id) if appt.room_id else None,
+            "reschedule_count": appt.reschedule_count,
+        }
+
+        try:
+            async with self._session.begin_nested():
+                appt.starts_at = payload.starts_at
+                appt.ends_at = ends_at
+                appt.occupied_until = occupied_until
+                appt.room_id = payload.room_id
+                appt.reschedule_count += 1
+                appt.updated_at = now
+                await self._session.flush()
+        except IntegrityError as exc:
+            if extract_pg_sqlstate(exc) == EXCLUSION_VIOLATION:
+                logger.warning(
+                    "appointment_reschedule_exclusion_conflict",
+                    clinic_id=str(clinic_id),
+                    constraint=_extract_constraint_name(exc),
+                )
+                raise SlotUnavailableError(
+                    "Horário indisponível para o profissional ou sala selecionados."
+                ) from exc
+            raise
+
+        self._repo.add_status_history(
+            AppointmentStatusHistory(
+                clinic_id=clinic_id,
+                appointment_id=appt.id,
+                from_status=appt.status,
+                to_status=appt.status,
+                changed_by=user.user_id,
+                reason=payload.reason,
+                changed_at=now,
+            )
+        )
+        await self._audit.record(
+            clinic_id=clinic_id,
+            actor_user_id=user.user_id,
+            actor_type="user",
+            action="appointment.rescheduled",
+            entity="appointment",
+            entity_id=appt.id,
+            before=before_snapshot,
+            after={
+                "starts_at": appt.starts_at.isoformat(),
+                "ends_at": appt.ends_at.isoformat(),
+                "occupied_until": appt.occupied_until.isoformat(),
+                "room_id": str(appt.room_id) if appt.room_id else None,
+                "reschedule_count": appt.reschedule_count,
+                "has_reason": payload.reason is not None,
+            },
+            ip=ip,
+            request_id=request_id,
+        )
+
+        await self._session.flush()
+        await self._session.refresh(appt)
+        return AppointmentResponse.model_validate(appt)

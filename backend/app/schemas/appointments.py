@@ -81,6 +81,8 @@ class AppointmentCreateRequest(BaseModel):
 class AppointmentRescheduleRequest(BaseModel):
     """Transactional reschedule payload (§4.7)."""
 
+    model_config = ConfigDict(extra="forbid")
+
     starts_at: datetime
     room_id: uuid.UUID | None = None
     reason: str | None = Field(default=None, max_length=300)

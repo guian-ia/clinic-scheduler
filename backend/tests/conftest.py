@@ -47,4 +47,8 @@ async def _enforce_test_database_for_integration(
                 _VERIFIED_LIVE_TEST_DB = True
             finally:
                 await dispose_engines()
-    yield
+    try:
+        yield
+    finally:
+        if is_integration and os.getenv("RUN_INTEGRATION_TESTS") == "1":
+            await dispose_engines()

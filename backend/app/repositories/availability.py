@@ -110,6 +110,7 @@ class AvailabilityRepository:
         professional_id: uuid.UUID,
         window_start_utc: datetime,
         window_end_utc: datetime,
+        exclude_appointment_id: uuid.UUID | None = None,
     ) -> list[tuple[datetime, datetime]]:
         inactive_statuses = tuple(s.value for s in SLOT_RELEASING_STATUSES)
         lower_bound_utc = window_start_utc - MAX_APPOINTMENT_SPAN
@@ -125,4 +126,6 @@ class AvailabilityRepository:
             )
             .order_by(Appointment.starts_at.asc())
         )
+        if exclude_appointment_id is not None:
+            stmt = stmt.where(Appointment.id != exclude_appointment_id)
         return [(row[0], row[1]) for row in (await self._session.execute(stmt)).all()]
