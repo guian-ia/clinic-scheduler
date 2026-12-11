@@ -228,3 +228,17 @@ Este arquivo registra a execução fase a fase de acordo com `docs/SPEC.md` §14
   - Reutilização integral de `BookingService.transition_status(..., to_status=AppointmentStatus.AGUARDANDO_ATENDIMENTO)` (`confirmado -> aguardando_atendimento`), com `SELECT ... FOR UPDATE`, gravação atômica de `appointment_status_history` e `audit_logs` sem PII, e preservação do cache Redis (check-in não libera slot).
   - Testes TDD em `tests/unit/test_bloco3c35_check_in.py` e `tests/integration/test_bloco3c35_check_in_integration.py` (positivos, negativos, concorrência via `asyncio.gather` e rollback atômico).
 - **Fechamento:** validação aprovada em `api-dev` (`ruff check .` limpo, `mypy --strict app scripts` em 83 arquivos sem erros, 18/18 testes específicos aprovados, 268/268 na suíte completa com 89% de cobertura, `git diff --check` limpo).
+
+---
+
+## Fase 3 — Backend: Bloco 3D.1 (Fundação do Portal Público, Catálogo, Disponibilidade e Hardening)
+
+- **Status:** Concluído na branch `phase-3d/public-portal` (documentação de decisões em `ADR-033`).
+- **Entregáveis:**
+  - `GET /api/v1/public/clinics/{slug}`, `GET /api/v1/public/clinics/{slug}/catalog` e `GET /api/v1/public/clinics/{slug}/availability` (`app/api/v1/public.py`, registrado em `app/api/v1/router.py`).
+  - `PublicPortalService` (`app/services/public_portal.py`) e `PublicRepository` (`app/repositories/public.py`) usando `resolve_clinic_slug(citext)` sob `app_user`, bloqueando `suspensa` (`403 clinic_unavailable`), liberando `trial`/`ativa`/`inadimplente` (`200`), aplicando `set_config('app.clinic_id', ...)` para RLS e delegando disponibilidade ao `AvailabilityService`.
+  - Schemas positivos `PublicClinicResponse`, `PublicProfessionalResponse`, `PublicServiceResponse` e `PublicCatalogResponse` (`app/schemas/public.py`) com `ConfigDict(extra="forbid")`, sem dados internos/PII.
+  - Rate limiting por IP (`60 req/min/IP` via `SlidingWindowRateLimiter`, operando em modo *fail-closed* `503` quando o Redis está indisponível).
+  - Hardening de logs e headers: `redact_public_path` em `AccessLogMiddleware` (`app/middlewares/access_log.py`) mascarando tokens em `/api/v1/public/appointments/<redacted>` e `Cache-Control: no-store` + `Referrer-Policy: no-referrer` em `SecurityHeadersMiddleware` (`app/middlewares/security_headers.py`) para `/api/v1/public/appointments/`, `.../otp` e `.../availability`.
+  - Testes TDD em `tests/unit/test_bloco3d1_public_schemas_and_logging.py` e `tests/integration/test_bloco3d1_public_catalog_and_availability_integration.py`.
+- **Limitações / próximo passo:** OTP, adaptador WhatsApp, criação pública (`3D.2`) e autoatendimento por token (`3D.3`, incluindo migration `0005_appointment_token_resolver`) **não** foram implementados nesta etapa e aguardam autorização para o Bloco 3D.2.
