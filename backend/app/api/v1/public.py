@@ -6,17 +6,34 @@ from datetime import date
 from typing import Annotated
 
 import redis.asyncio as aioredis
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, status
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_client_ip, get_redis_client
-from app.core.clock import Clock, get_clock
+from app.config.settings import Settings, get_settings
+from app.core.clock import Clock, get_booking_clock, get_clock
 from app.core.errors import AppError, ProblemDetail
 from app.database.session import tenant_sessionmaker
+from app.integrations.notifications import FakeNotificationAdapter, NotificationPort
+from app.integrations.turnstile import (
+    CloudflareTurnstileVerifier,
+    FailClosedTurnstileVerifier,
+    FakeTurnstileVerifier,
+    TurnstileVerifier,
+)
+from app.integrations.whatsapp import WhatsAppOtpAdapter
 from app.middlewares.rate_limit import SlidingWindowRateLimiter
 from app.schemas.appointments import AvailabilityQueryParams, AvailabilityResponse
-from app.schemas.public import PublicCatalogResponse, PublicClinicResponse
+from app.schemas.public import (
+    PublicAppointmentCreateRequest,
+    PublicAppointmentCreateResponse,
+    PublicCatalogResponse,
+    PublicClinicResponse,
+    PublicOtpRequest,
+    PublicOtpResponse,
+)
+from app.services.availability import AvailabilityCache
 from app.services.public_portal import PublicPortalService
 
 router = APIRouter(prefix="/public", tags=["Portal Público"])
@@ -46,6 +63,35 @@ async def _enforce_public_read_rate_limit(
 def _redis_from_request(request: Request) -> aioredis.Redis | None:
     client = getattr(request.app.state, "redis", None)
     return client if isinstance(client, aioredis.Redis) else None
+
+
+def get_turnstile_verifier(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> TurnstileVerifier:
+    secret = settings.TURNSTILE_SECRET.get_secret_value().strip()
+    if settings.ENV in ("development", "test"):
+        return (
+            CloudflareTurnstileVerifier(secret=secret)
+            if secret
+            else FakeTurnstileVerifier()
+        )
+    if not secret:
+        return FailClosedTurnstileVerifier()
+    return CloudflareTurnstileVerifier(secret=secret)
+
+
+def get_notification_port(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> NotificationPort:
+    if settings.ENV in ("development", "test"):
+        return FakeNotificationAdapter()
+    return WhatsAppOtpAdapter(
+        phone_number_id=settings.WHATSAPP_PHONE_NUMBER_ID,
+        access_token=settings.WHATSAPP_ACCESS_TOKEN.get_secret_value(),
+        template_name=settings.WHATSAPP_OTP_TEMPLATE_NAME,
+        language_code=settings.WHATSAPP_OTP_LANGUAGE,
+        base_url=settings.WHATSAPP_API_BASE_URL,
+    )
 
 
 @router.get(
@@ -138,3 +184,94 @@ async def get_public_availability(
         clock=clock,
         redis=_redis_from_request(request),
     ).get_availability(slug=slug, query=query)
+
+
+@router.post(
+    "/clinics/{slug}/otp",
+    response_model=PublicOtpResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        403: {"model": ProblemDetail, "description": "Clínica indisponível ou captcha inválido"},
+        404: {"model": ProblemDetail, "description": "Clínica não encontrada"},
+        429: {"model": ProblemDetail, "description": "Limite de requisições excedido"},
+        503: {"model": ProblemDetail, "description": "Canal de envio ou Redis indisponível"},
+    },
+    summary="Solicitar código OTP de 6 dígitos para agendamento público",
+)
+async def request_public_otp(
+    slug: str,
+    payload: PublicOtpRequest,
+    request: Request,
+    client_ip: Annotated[str, Depends(get_client_ip)],
+    redis_client: Annotated[aioredis.Redis, Depends(get_redis_client)],
+    session: Annotated[AsyncSession, Depends(_get_public_tenant_session)],
+    clock: Annotated[Clock, Depends(get_clock)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    turnstile: Annotated[TurnstileVerifier, Depends(get_turnstile_verifier)],
+    notifications: Annotated[NotificationPort, Depends(get_notification_port)],
+) -> PublicOtpResponse:
+    return await PublicPortalService(
+        session=session,
+        clock=clock,
+        redis=redis_client,
+    ).request_otp(
+        slug=slug,
+        payload=payload,
+        client_ip=client_ip,
+        settings=settings,
+        turnstile=turnstile,
+        notifications=notifications,
+    )
+
+
+@router.post(
+    "/clinics/{slug}/appointments",
+    response_model=PublicAppointmentCreateResponse,
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        402: {"model": ProblemDetail, "description": "Limite mensal do plano atingido"},
+        403: {"model": ProblemDetail, "description": "Clínica indisponível"},
+        404: {"model": ProblemDetail, "description": "Clínica ou recurso não encontrado"},
+        409: {"model": ProblemDetail, "description": "Horário indisponível"},
+        422: {"model": ProblemDetail, "description": "OTP inválido/expirado ou regra violada"},
+        429: {"model": ProblemDetail, "description": "Limite de requisições excedido"},
+        503: {"model": ProblemDetail, "description": "Redis indisponível"},
+    },
+    summary="Criar agendamento público com validação atômica de OTP",
+)
+async def create_public_appointment(
+    slug: str,
+    payload: PublicAppointmentCreateRequest,
+    request: Request,
+    client_ip: Annotated[str, Depends(get_client_ip)],
+    redis_client: Annotated[aioredis.Redis, Depends(get_redis_client)],
+    session: Annotated[AsyncSession, Depends(_get_public_tenant_session)],
+    clock: Annotated[Clock, Depends(get_clock)],
+    booking_clock: Annotated[Clock, Depends(get_booking_clock)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    notifications: Annotated[NotificationPort, Depends(get_notification_port)],
+) -> PublicAppointmentCreateResponse:
+    request_id = getattr(request.state, "request_id", None)
+    resp, raw_token, clinic_id, _patient_id = await PublicPortalService(
+        session=session,
+        clock=clock,
+        redis=redis_client,
+    ).create_public_appointment(
+        slug=slug,
+        payload=payload,
+        client_ip=client_ip,
+        user_agent=request.headers.get("user-agent"),
+        request_id=str(request_id) if request_id is not None else None,
+        settings=settings,
+        booking_clock=booking_clock,
+    )
+    await session.commit()
+    await AvailabilityCache(redis_client).bump_professional(clinic_id, resp.professional_id)
+    await notifications.notify_appointment_created(
+        clinic_id=clinic_id,
+        appointment_id=resp.id,
+        patient_phone_e164=payload.phone_e164,
+        patient_email=str(payload.email) if payload.email is not None else None,
+        raw_token=raw_token,
+    )
+    return resp

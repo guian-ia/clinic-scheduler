@@ -223,6 +223,117 @@ class BookingService:
             created_by=user.user_id,
         )
 
+        await self._persist_new_appointment(
+            clinic_id=clinic_id,
+            appointment=appointment,
+            actor_user_id=user.user_id,
+            actor_type="user",
+            ip=ip,
+            request_id=request_id,
+        )
+
+        if idempotency_row_id is not None:
+            await self._repo.finalize_idempotency_key(
+                idempotency_id=idempotency_row_id,
+                appointment_id=appointment.id,
+                status_code=201,
+            )
+
+        await self._session.flush()
+        await self._session.refresh(appointment)
+        return AppointmentResponse.model_validate(appointment)
+
+    async def create_portal_appointment(
+        self,
+        *,
+        clinic_id: uuid.UUID,
+        patient_id: uuid.UUID,
+        professional_id: uuid.UUID,
+        service_id: uuid.UUID,
+        starts_at: datetime,
+        token_hash: str,
+        token_expires_at: datetime,
+        ip: str | None = None,
+        request_id: str | None = None,
+    ) -> AppointmentResponse:
+        """Create a portal appointment reusing staff slot validation, SAVEPOINT, and audit."""
+        clinic = await self._avail_repo.get_clinic(clinic_id)
+        if clinic is None:
+            raise NotFoundError("Clínica não encontrada.")
+
+        professional = await self._avail_repo.get_active_professional(clinic_id, professional_id)
+        if professional is None or not professional.public_bookable:
+            raise NotFoundError("Profissional não encontrado.")
+
+        service = await self._avail_repo.get_active_service(clinic_id, service_id)
+        if service is None:
+            raise NotFoundError("Serviço não encontrado.")
+
+        if not await self._avail_repo.professional_offers_service(
+            clinic_id, professional_id, service_id
+        ):
+            raise AppError(
+                "Profissional não realiza o serviço selecionado.",
+                status_code=422,
+                error_code="service_not_offered_by_professional",
+                title="Serviço incompatível com o profissional",
+            )
+
+        now = self._clock.now()
+        ends_at, occupied_until = await self._validate_slot_for_professional(
+            clinic_id=clinic_id,
+            professional_id=professional_id,
+            clinic_timezone=clinic.timezone,
+            slot_step_minutes=clinic.slot_step_minutes,
+            min_booking_notice_minutes=clinic.min_booking_notice_minutes,
+            booking_horizon_days=clinic.booking_horizon_days,
+            duration_minutes=service.duration_minutes,
+            buffer_minutes=service.buffer_minutes,
+            starts_at=starts_at,
+            is_walk_in=False,
+            now=now,
+        )
+
+        appointment = Appointment(
+            clinic_id=clinic_id,
+            patient_id=patient_id,
+            professional_id=professional_id,
+            service_id=service_id,
+            room_id=None,
+            insurance_id=None,
+            payment_type=PaymentType.PARTICULAR.value,
+            starts_at=starts_at,
+            ends_at=ends_at,
+            occupied_until=occupied_until,
+            status=AppointmentStatus.PENDENTE.value,
+            source=AppointmentSource.PORTAL.value,
+            is_walk_in=False,
+            token_hash=token_hash,
+            token_expires_at=token_expires_at,
+            created_by=None,
+        )
+        await self._persist_new_appointment(
+            clinic_id=clinic_id,
+            appointment=appointment,
+            actor_user_id=None,
+            actor_type="patient",
+            ip=ip,
+            request_id=request_id,
+        )
+        await self._session.flush()
+        await self._session.refresh(appointment)
+        return AppointmentResponse.model_validate(appointment)
+
+    async def _persist_new_appointment(
+        self,
+        *,
+        clinic_id: uuid.UUID,
+        appointment: Appointment,
+        actor_user_id: uuid.UUID | None,
+        actor_type: str,
+        ip: str | None,
+        request_id: str | None,
+    ) -> None:
         try:
             async with self._session.begin_nested():
                 self._repo.add_appointment(appointment)
@@ -245,13 +356,13 @@ class BookingService:
                 appointment_id=appointment.id,
                 from_status=None,
                 to_status=AppointmentStatus.PENDENTE.value,
-                changed_by=user.user_id,
+                changed_by=actor_user_id,
             )
         )
         await self._audit.record(
             clinic_id=clinic_id,
-            actor_user_id=user.user_id,
-            actor_type="user",
+            actor_user_id=actor_user_id,
+            actor_type=actor_type,
             action="appointment.created",
             entity="appointment",
             entity_id=appointment.id,
@@ -263,21 +374,11 @@ class BookingService:
                 "occupied_until": appointment.occupied_until.isoformat(),
                 "status": appointment.status,
                 "is_walk_in": appointment.is_walk_in,
+                "source": appointment.source,
             },
             ip=ip,
             request_id=request_id,
         )
-
-        if idempotency_row_id is not None:
-            await self._repo.finalize_idempotency_key(
-                idempotency_id=idempotency_row_id,
-                appointment_id=appointment.id,
-                status_code=201,
-            )
-
-        await self._session.flush()
-        await self._session.refresh(appointment)
-        return AppointmentResponse.model_validate(appointment)
 
     @staticmethod
     def _build_patient_summary(
