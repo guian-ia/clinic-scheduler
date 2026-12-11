@@ -257,3 +257,14 @@ Este arquivo registra a execução fase a fase de acordo com `docs/SPEC.md` §14
   - `PublicPortalService.create_public_appointment` + `BookingService.create_portal_appointment` (`app/services/public_portal.py`, `app/services/bookings.py`, `app/repositories/public.py`): lookup/upsert de paciente por `(clinic_id, phone_e164)` sob sessão tenant RLS (`app_user`), limite mensal `plans.max_appointments_month` protegido por `pg_advisory_xact_lock`, limite de agendamentos `pendente` simultâneos por telefone (`PUBLIC_MAX_PENDING_APPOINTMENTS_PER_PHONE`, padrão `3`), registro de consentimentos LGPD (`PatientConsent`), token público 256 bits persistido somente como `SHA-256` (`token_hash`, `token_expires_at = starts_at`) e reutilização integral de validação de slots, `SAVEPOINT` `23P01 -> 409 slot_unavailable`, histórico e auditoria.
   - Testes TDD em `tests/unit/test_bloco3d2_otp_and_whatsapp.py` e `tests/integration/test_bloco3d2_public_booking_integration.py`.
 - **Limitações / próximo passo:** `WhatsAppOtpAdapter` não foi validado contra a API real da Meta por ausência de credenciais/template de produção no ambiente de testes (validado com `httpx.MockTransport`). Autoatendimento por `{token}` (`GET/confirm/cancel/reschedule`), `resolve_appointment_token` e migration `0005_appointment_token_resolver` pertencem ao **Bloco 3D.3** e não foram iniciados.
+
+---
+
+## Fase 3 — Hardening de Concorrência (Eliminação de Deadlocks `40P01` em Agendamentos)
+
+- **Status:** Concluído na branch `phase-3d/public-portal` (`ADR-034`).
+- **Entregáveis:**
+  - `compute_booking_lock_keys` e `BookingRepository.acquire_advisory_locks` (`app/services/bookings.py`, `app/repositories/bookings.py`) aplicando `pg_advisory_xact_lock` ordenado por profissional/sala antes da validação de slot e `INSERT`/`UPDATE` em `create_appointment`, `create_portal_appointment` e `reschedule_appointment` (ordem global: limite mensal → advisory locks ordenados → `FOR UPDATE`).
+  - Mapeamento defensivo de `40P01` (`DEADLOCK_DETECTED`) e `40001` (`SERIALIZATION_FAILURE`) em `app/core/errors.py` e `_handle_booking_db_conflict` para `409 slot_unavailable` com rollback do `SAVEPOINT`.
+  - Contadores Prometheus sem PII (`app/core/metrics.py`): `booking_conflicts_total{reason}` e `booking_deadlocks_total`.
+  - Testes TDD unitários (`tests/unit/test_booking_concurrency_and_deadlock.py`) e matriz de concorrência `N = 20` (`tests/integration/test_booking_concurrency_matrix_integration.py`).

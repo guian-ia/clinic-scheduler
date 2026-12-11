@@ -348,5 +348,15 @@ Aplicando `@threat-modeling-expert` e `@secrets-management` sobre o DDL e infrae
     - `AccessLogMiddleware` mascara segmentos de token em `/api/v1/public/appointments/<redacted>`.
     - `SecurityHeadersMiddleware` garante `Referrer-Policy: no-referrer` e `Cache-Control: no-store` também nos endpoints públicos sensíveis (`/api/v1/public/appointments/`, `/api/v1/public/clinics/*/otp` e `/api/v1/public/clinics/*/availability`).
 
+---
+
+## ADR-034 — Controle de Concorrência em Agendamentos, Locks Consultivos Ordenados e Prevenção de Deadlock (`40P01`)
+
+- **Contexto:** Sob escrita concorrente no mesmo horário, duas transações simultâneas que passavam pela validação inicial executavam `INSERT INTO appointments` em paralelo; ao inserir nas duas constraints GiST `EXCLUDE` (`no_overlap_professional` e `no_overlap_room`), ambas podiam adquirir entrada no índice e aguardar o XID uma da outra (`ShareLock on transaction`), gerando `40P01 DeadlockDetectedError` (9/30 falhas na medição baseline) e resposta HTTP `500` em vez de `409 slot_unavailable`.
+- **Decisões:**
+  - **Locks consultivos ordenados (`pg_advisory_xact_lock`):** antes de validar o slot e executar `INSERT`/`UPDATE`, todos os caminhos de escrita (`create_appointment`, `create_portal_appointment`, `reschedule_appointment`) adquirem locks consultivos transacionais determinísticos (64 bits via `blake2b` sobre `"prof:{id}"` e `"room:{id}"`) **deduplicados e ordenados de forma crescente**.
+  - **Ordem global de locks:** (1) lock do limite mensal do portal (`portal_month_limit:{clinic_id}` no 3D.2), (2) locks ordenados de profissional/sala(s) (`compute_booking_lock_keys`), (3) lock de linha `SELECT ... FOR UPDATE` (no reagendamento, o `professional_id`/`room_id` é lido antes sem `FOR UPDATE` para manter a ordem estrita e evitar ciclos).
+  - **Rede de segurança e defesa em profundidade:** as constraints GiST `no_overlap_professional` e `no_overlap_room` permanecem ativas; `_persist_new_appointment` e `reschedule_appointment` capturam `DBAPIError` para `23P01` (`EXCLUSION_VIOLATION`), `40P01` (`DEADLOCK_DETECTED`) e `40001` (`SERIALIZATION_FAILURE`), revertem o `SAVEPOINT`, incrementam métricas Prometheus sem PII (`booking_conflicts_total{reason}`, `booking_deadlocks_total`) e retornam `409 slot_unavailable`.
+
 
 
