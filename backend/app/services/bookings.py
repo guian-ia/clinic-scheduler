@@ -3,10 +3,11 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from collections.abc import Sequence
 from datetime import datetime, time, timedelta
 
 import structlog
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.appointments import (
@@ -24,7 +25,9 @@ from app.core.appointments import (
 )
 from app.core.clock import Clock
 from app.core.errors import (
+    DEADLOCK_DETECTED,
     EXCLUSION_VIOLATION,
+    SERIALIZATION_FAILURE,
     AppError,
     AuthorizationError,
     ConflictError,
@@ -32,6 +35,7 @@ from app.core.errors import (
     SlotUnavailableError,
     extract_pg_sqlstate,
 )
+from app.core.metrics import BOOKING_CONFLICTS_TOTAL, BOOKING_DEADLOCKS_TOTAL
 from app.core.rbac import Action, Role, authorize, belongs_to_professional
 from app.core.tenancy import AuthenticatedUser
 from app.models import Appointment, AppointmentStatusHistory, Patient
@@ -69,7 +73,7 @@ def _hash_create_payload(payload: AppointmentCreateRequest) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def _extract_constraint_name(exc: IntegrityError) -> str | None:
+def _extract_constraint_name(exc: DBAPIError) -> str | None:
     orig = exc.orig
     diag = getattr(orig, "diag", None)
     if diag is not None:
@@ -82,6 +86,64 @@ def _extract_constraint_name(exc: IntegrityError) -> str | None:
         if isinstance(name, str):
             return name
     return None
+
+
+def _advisory_key(namespace: str, entity_id: uuid.UUID) -> int:
+    digest = hashlib.blake2b(
+        f"{namespace}:{entity_id}".encode("ascii"),
+        digest_size=8,
+    ).digest()
+    return int.from_bytes(digest, byteorder="big", signed=True)
+
+
+def compute_booking_lock_keys(
+    *,
+    professional_id: uuid.UUID,
+    room_ids: Sequence[uuid.UUID | None],
+) -> list[int]:
+    """Build sorted, deduplicated 64-bit advisory lock keys for professional and rooms."""
+    keys = {_advisory_key("prof", professional_id)}
+    for rid in room_ids:
+        if rid is not None:
+            keys.add(_advisory_key("room", rid))
+    return sorted(keys)
+
+
+def _handle_booking_db_conflict(
+    *,
+    exc: DBAPIError,
+    clinic_id: uuid.UUID,
+    event_name: str,
+) -> None:
+    sqlstate = extract_pg_sqlstate(exc)
+    if sqlstate == EXCLUSION_VIOLATION:
+        constraint = _extract_constraint_name(exc)
+        reason = (
+            "overlap_room"
+            if constraint is not None and "room" in constraint
+            else "overlap_professional"
+        )
+        BOOKING_CONFLICTS_TOTAL.labels(reason=reason).inc()
+        logger.warning(
+            event_name,
+            clinic_id=str(clinic_id),
+            constraint=constraint,
+            sqlstate=sqlstate,
+        )
+        raise SlotUnavailableError(
+            "Horário indisponível para o profissional ou sala selecionados."
+        ) from exc
+    if sqlstate in (DEADLOCK_DETECTED, SERIALIZATION_FAILURE):
+        BOOKING_DEADLOCKS_TOTAL.inc()
+        BOOKING_CONFLICTS_TOTAL.labels(reason="deadlock_retry").inc()
+        logger.warning(
+            "booking_db_concurrency_abort",
+            clinic_id=str(clinic_id),
+            sqlstate=sqlstate,
+        )
+        raise SlotUnavailableError(
+            "Horário indisponível devido a solicitação simultânea. Tente novamente."
+        ) from exc
 
 
 class BookingService:
@@ -192,6 +254,13 @@ class BookingService:
             if insurance is None:
                 raise NotFoundError("Convênio não encontrado.")
 
+        await self._repo.acquire_advisory_locks(
+            compute_booking_lock_keys(
+                professional_id=payload.professional_id,
+                room_ids=[payload.room_id],
+            )
+        )
+
         ends_at, occupied_until = await self._validate_slot_for_professional(
             clinic_id=clinic_id,
             professional_id=payload.professional_id,
@@ -280,6 +349,7 @@ class BookingService:
             )
 
         now = self._clock.now()
+
         ends_at, occupied_until = await self._validate_slot_for_professional(
             clinic_id=clinic_id,
             professional_id=professional_id,
@@ -338,16 +408,12 @@ class BookingService:
             async with self._session.begin_nested():
                 self._repo.add_appointment(appointment)
                 await self._session.flush()
-        except IntegrityError as exc:
-            if extract_pg_sqlstate(exc) == EXCLUSION_VIOLATION:
-                logger.warning(
-                    "appointment_exclusion_conflict",
-                    clinic_id=str(clinic_id),
-                    constraint=_extract_constraint_name(exc),
-                )
-                raise SlotUnavailableError(
-                    "Horário indisponível para o profissional ou sala selecionados."
-                ) from exc
+        except DBAPIError as exc:
+            _handle_booking_db_conflict(
+                exc=exc,
+                clinic_id=clinic_id,
+                event_name="appointment_exclusion_conflict",
+            )
             raise
 
         self._repo.add_status_history(
@@ -684,6 +750,17 @@ class BookingService:
             raise AuthorizationError("Usuário não está vinculado a uma clínica.")
 
         clinic_id = user.clinic_id
+        appt_ref = await self._repo.get_appointment_by_id(clinic_id, appointment_id)
+        if appt_ref is None:
+            raise NotFoundError("Agendamento não encontrado.")
+
+        await self._repo.acquire_advisory_locks(
+            compute_booking_lock_keys(
+                professional_id=appt_ref.professional_id,
+                room_ids=[appt_ref.room_id, payload.room_id],
+            )
+        )
+
         appt = await self._repo.get_appointment_for_update(clinic_id, appointment_id)
         if appt is None:
             raise NotFoundError("Agendamento não encontrado.")
@@ -710,6 +787,7 @@ class BookingService:
                 raise NotFoundError("Sala não encontrada.")
 
         now = self._clock.now()
+
         ends_at, occupied_until = await self._validate_slot_for_professional(
             clinic_id=clinic_id,
             professional_id=appt.professional_id,
@@ -742,16 +820,12 @@ class BookingService:
                 appt.reschedule_count += 1
                 appt.updated_at = now
                 await self._session.flush()
-        except IntegrityError as exc:
-            if extract_pg_sqlstate(exc) == EXCLUSION_VIOLATION:
-                logger.warning(
-                    "appointment_reschedule_exclusion_conflict",
-                    clinic_id=str(clinic_id),
-                    constraint=_extract_constraint_name(exc),
-                )
-                raise SlotUnavailableError(
-                    "Horário indisponível para o profissional ou sala selecionados."
-                ) from exc
+        except DBAPIError as exc:
+            _handle_booking_db_conflict(
+                exc=exc,
+                clinic_id=clinic_id,
+                event_name="appointment_reschedule_exclusion_conflict",
+            )
             raise
 
         self._repo.add_status_history(

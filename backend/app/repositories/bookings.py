@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from datetime import datetime
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -91,6 +92,14 @@ class BookingRepository:
 
     def add_status_history(self, history: AppointmentStatusHistory) -> None:
         self._session.add(history)
+
+    async def acquire_advisory_locks(self, lock_keys: Sequence[int]) -> None:
+        """Acquire transaction-scoped advisory locks in caller-provided sorted order."""
+        for key in lock_keys:
+            await self._session.execute(
+                text("SELECT pg_advisory_xact_lock(:lock_key)"),
+                {"lock_key": key},
+            )
 
     async def delete_expired_idempotency_key(
         self,
