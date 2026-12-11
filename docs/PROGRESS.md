@@ -217,3 +217,14 @@ Este arquivo registra a execução fase a fase de acordo com `docs/SPEC.md` §14
   - `BookingService.reschedule_appointment` e helper compartilhado `_validate_slot_for_professional` (`app/services/bookings.py`): `SELECT ... FOR UPDATE`, `ensure_reschedulable_status`, validação de passado/antecedência/horizonte/expediente/bloqueios/conflitos, atualização atômica sob `SAVEPOINT` (`23P01` -> `409 slot_unavailable`), incremento de `reschedule_count`, registro em `appointment_status_history` e `audit_logs` sem PII, e `AvailabilityCache.bump_professional` pós-commit.
   - Testes TDD em `tests/unit/test_bloco3c34_reschedule_schemas.py` e `tests/integration/test_bloco3c34_booking_reschedule_integration.py`.
 - **Fechamento:** validação aprovada em `api-dev` (Ruff limpo, Mypy strict em 83 arquivos, 18 testes específicos aprovados, 250/250 na suíte completa com 89% de cobertura, `git diff --check` limpo).
+
+---
+
+## Fase 3 — Backend: Bloco 3C.3.5 (Check-in de Agendamentos)
+
+- **Status:** Concluído e validado na branch `phase-3c/3c3-agendamentos`.
+- **Entregáveis:**
+  - `POST /api/v1/appointments/{appointment_id}/check-in` (`app/api/v1/appointments.py`) protegido por `require_clinic_permission(Action.APPOINTMENTS_CHECK_IN)` (`clinic_admin` e `receptionist`; `professional` bloqueado com `403`, clínica suspensa bloqueada com `403 clinic_suspended`).
+  - Reutilização integral de `BookingService.transition_status(..., to_status=AppointmentStatus.AGUARDANDO_ATENDIMENTO)` (`confirmado -> aguardando_atendimento`), com `SELECT ... FOR UPDATE`, gravação atômica de `appointment_status_history` e `audit_logs` sem PII, e preservação do cache Redis (check-in não libera slot).
+  - Testes TDD em `tests/unit/test_bloco3c35_check_in.py` e `tests/integration/test_bloco3c35_check_in_integration.py` (positivos, negativos, concorrência via `asyncio.gather` e rollback atômico).
+- **Fechamento:** validação aprovada em `api-dev` (`ruff check .` limpo, `mypy --strict app scripts` em 83 arquivos sem erros, 18/18 testes específicos aprovados, 268/268 na suíte completa com 89% de cobertura, `git diff --check` limpo).

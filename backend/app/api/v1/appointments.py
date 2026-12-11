@@ -283,3 +283,44 @@ async def reschedule_appointment(
         user.clinic_id, result.professional_id
     )
     return result
+
+
+@router.post(
+    "/{appointment_id}/check-in",
+    response_model=AppointmentResponse,
+    responses={
+        403: {"model": ProblemDetail, "description": "Sem permissão ou clínica suspensa"},
+        404: {"model": ProblemDetail, "description": "Agendamento não encontrado"},
+        422: {"model": ProblemDetail, "description": "Transição inválida para check-in"},
+    },
+    summary="Realizar check-in do agendamento",
+)
+async def check_in_appointment(
+    appointment_id: uuid.UUID,
+    request: Request,
+    user: Annotated[
+        AuthenticatedUser,
+        Depends(require_clinic_permission(Action.APPOINTMENTS_CHECK_IN)),
+    ],
+    session: Annotated[AsyncSession, Depends(get_tenant_session)],
+    clock: Annotated[Clock, Depends(get_booking_clock)],
+    client_ip: Annotated[str, Depends(get_client_ip)],
+) -> AppointmentResponse:
+    if user.clinic_id is None:
+        raise AuthorizationError("Usuário não está vinculado a uma clínica.")
+    request_id = getattr(request.state, "request_id", None)
+    result, should_invalidate = await BookingService(
+        session=session, clock=clock
+    ).transition_status(
+        user=user,
+        appointment_id=appointment_id,
+        to_status=AppointmentStatus.AGUARDANDO_ATENDIMENTO,
+        ip=client_ip,
+        request_id=str(request_id) if request_id is not None else None,
+    )
+    await session.commit()
+    if should_invalidate:
+        await AvailabilityCache(_redis_from_request(request)).bump_professional(
+            user.clinic_id, result.professional_id
+        )
+    return result
