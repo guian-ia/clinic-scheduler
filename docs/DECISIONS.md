@@ -319,5 +319,34 @@ Aplicando `@threat-modeling-expert` e `@secrets-management` sobre o DDL e infrae
   - *Replay de `Idempotency-Key`:* escopo por `(clinic_id, user_id, route, key_hash)` impede replay entre clínicas ou usuários distintos.
   - *Exposição de PII:* `AuditService` grava apenas UUIDs, horários e status (sem nome, telefone ou e-mail).
 
+---
+
+## ADR-033 — Bloco 3D: Portal Público, OTP/HMAC, Entrega Desacoplada e `resolve_appointment_token`
+
+- **Contexto:** Planejamento arquitetural e endurecimento de segurança do Portal Público do Paciente (`/api/v1/public/*`, dividido em subblocos 3D.1, 3D.2 e 3D.3). *Nota: este ADR registra decisões arquiteturais aprovadas; cada subbloco só é considerado implementado após sua entrega e validação específicas.*
+- **Decisões:**
+  - **Token público e notificações (3D.2 / 3D.3):**
+    - Gerar token criptográfico de 256 bits (`secrets.token_urlsafe(32)`), persistindo exclusivamente o hash `SHA-256` em `appointments.token_hash`, com `token_expires_at = starts_at`.
+    - Nunca expor tokens crus em respostas HTTP de produção/staging (`SPEC.md §8.2`).
+    - Utilizar porta desacoplada (`NotificationPort`), com adaptador fake em `development`/`test` (sem exposição em respostas HTTP nem em logs) e integração futura com `notification_outbox` e worker ARQ no **Bloco 3E**.
+    - **Exceção transitória para WhatsApp:** disparo síncrono mínimo via WhatsApp Cloud API é permitido **exclusivamente para OTP** no Bloco 3D.2 (condicionado à validação técnica de credenciais, template aprovado e egress de rede); em `production`/`staging`, operar em modo *fail-closed* com HTTP `503` caso não exista canal real configurado. Agendamentos, lembretes e demais notificações não devem ser disparados sincronamente no caminho principal, permanecendo destinados ao Bloco 3E.
+  - **OTP e identificação do paciente (3D.2):**
+    - OTP de 6 dígitos validado atomicamente durante a criação pública (`POST /public/clinics/{slug}/appointments`, sem endpoint `/otp/verify` separado), com TTL de `300` s, máximo de `5` tentativas e consumo único atômico via Redis Lua.
+    - Segredo exclusivo `OTP_HMAC_SECRET` independente de `JWT_SECRET`, usando HMAC-SHA256 com domínio por `(clinic_id, phone_e164)`; chaves Redis sem telefone em texto puro (`otp:{clinic_id}:{phone_hmac}`).
+    - Rate limiting deslizante por IP e por `(clinic_id, phone_hmac)`, anti-enumeração (respostas idênticas no `/otp`) e prevenção de replay.
+    - Lookup de paciente por `(clinic_id, phone_e164)` dentro da sessão tenant (`app_user`) sob RLS.
+    - **Ressalva técnica sobre comparação em Lua:** a comparação de comprimento fixo (64 chars hex) no script Lua evita *early-exit* do operador `==`, mas não constitui garantia criptográfica formal de tempo constante em nível de hardware; a segurança apoia-se na combinação de segredo restrito ao servidor Python, limite de 5 tentativas com `DEL` imediato e rate limiting.
+  - **Estados de clínica e limites do plano (3D.1 / 3D.2):**
+    - `trial`, `ativa` e `inadimplente`: permitidos no portal público (`SPEC.md §4.12`).
+    - `suspensa`: bloqueada com HTTP `403` (`clinic_unavailable`); slug inexistente retorna HTTP `404` (`clinic_not_found`).
+    - Respeitar `plans.max_appointments_month` na criação pública (`NULL` = ilimitado).
+  - **Resolução do token público (3D.3 — migration planejada `0005_appointment_token_resolver`):**
+    - Função SQL dedicada `public.resolve_appointment_token(p_token_hash text)` `SECURITY DEFINER`, `SET search_path = pg_catalog`, referências totalmente qualificadas (`public.appointments`), `REVOKE ALL FROM PUBLIC` e `GRANT EXECUTE TO app_user`.
+    - Role proprietária dedicada `token_resolver` (`NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT`) com **`BYPASSRLS` estritamente necessário** para localizar o agendamento sob `FORCE ROW LEVEL SECURITY` antes de `app.clinic_id` estar definido, e privilégio mínimo (`GRANT SELECT (id, clinic_id, token_hash) ON public.appointments`).
+    - Retorno estrito a `(appointment_id, clinic_id)` sem PII; toda leitura e mutação subsequente executa exclusivamente via `tenant_sessionmaker` (`app_user`) sob RLS e `FORCE ROW LEVEL SECURITY`.
+  - **Hardening transversal de logs e headers (3D.1):**
+    - `AccessLogMiddleware` mascara segmentos de token em `/api/v1/public/appointments/<redacted>`.
+    - `SecurityHeadersMiddleware` garante `Referrer-Policy: no-referrer` e `Cache-Control: no-store` também nos endpoints públicos sensíveis (`/api/v1/public/appointments/`, `/api/v1/public/clinics/*/otp` e `/api/v1/public/clinics/*/availability`).
+
 
 
