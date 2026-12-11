@@ -156,11 +156,20 @@ class Settings(BaseSettings):
     # Captcha (Turnstile)
     TURNSTILE_SECRET: SecretStr = SecretStr("")
 
+    # Public Portal OTP & Limits
+    OTP_HMAC_SECRET: SecretStr = SecretStr(
+        "dev-only-otp-hmac-secret-do-not-use-in-prod-change-me-1234"
+    )
+    PUBLIC_MAX_PENDING_APPOINTMENTS_PER_PHONE: int = Field(default=3, ge=1, le=20)
+
     # WhatsApp Cloud API (Meta)
+    WHATSAPP_API_BASE_URL: str = "https://graph.facebook.com/v21.0"
     WHATSAPP_PHONE_NUMBER_ID: str = ""
     WHATSAPP_ACCESS_TOKEN: SecretStr = SecretStr("")
     WHATSAPP_APP_SECRET: SecretStr = SecretStr("")
     WHATSAPP_VERIFY_TOKEN: SecretStr = SecretStr("")
+    WHATSAPP_OTP_TEMPLATE_NAME: str = ""
+    WHATSAPP_OTP_LANGUAGE: str = "pt_BR"
 
     # E-mail
     SMTP_HOST: str = ""
@@ -258,6 +267,17 @@ class Settings(BaseSettings):
                 "in staging/production"
             )
 
+        otp_secret = self.OTP_HMAC_SECRET.get_secret_value()
+        if _is_placeholder(otp_secret) or len(otp_secret) < 32:
+            raise ValueError(
+                "OTP_HMAC_SECRET must be set to a non-placeholder value of at least 32 characters "
+                "in staging/production"
+            )
+        if hmac.compare_digest(otp_secret, jwt_secret):
+            raise ValueError(
+                "OTP_HMAC_SECRET must be distinct from JWT_SECRET in staging/production"
+            )
+
         if "*" in self.CORS_ORIGINS or not self.CORS_ORIGINS:
             raise ValueError(
                 "CORS_ORIGINS must specify explicit origins without '*' in staging/production"
@@ -330,6 +350,17 @@ class Settings(BaseSettings):
                 "POSTGRES_PASSWORD, APP_DB_PASSWORD, and PLATFORM_DB_PASSWORD must be distinct "
                 "in staging/production"
             )
+
+    def get_otp_hmac_secret(self) -> bytes:
+        """Return OTP HMAC secret bytes, failing closed in staging/production if invalid."""
+        raw = self.OTP_HMAC_SECRET.get_secret_value()
+        if self.ENV in ("staging", "production") and (
+            _is_placeholder(raw)
+            or len(raw) < 32
+            or hmac.compare_digest(raw, self.JWT_SECRET.get_secret_value())
+        ):
+            raise ValueError("OTP_HMAC_SECRET inválido para staging/production.")
+        return raw.encode("utf-8")
 
     def _resolve_keyring(self, *, allow_dev_fallback: bool) -> dict[str, bytes]:
         keyring: dict[str, bytes] = {}
