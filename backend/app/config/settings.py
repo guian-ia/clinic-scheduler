@@ -160,7 +160,11 @@ class Settings(BaseSettings):
     OTP_HMAC_SECRET: SecretStr = SecretStr(
         "dev-only-otp-hmac-secret-do-not-use-in-prod-change-me-1234"
     )
+    OTP_CLINIC_HOURLY_LIMIT: int = Field(default=50, ge=1, le=10000)
+    OTP_CLINIC_DAILY_LIMIT: int = Field(default=200, ge=1, le=100000)
+    WHATSAPP_ALLOW_TRIAL_OTP: bool = False
     PUBLIC_MAX_PENDING_APPOINTMENTS_PER_PHONE: int = Field(default=3, ge=1, le=20)
+    BOOKING_LOCK_TIMEOUT_SECONDS: float = Field(default=3.0, ge=0.5, le=30.0)
 
     # WhatsApp Cloud API (Meta)
     WHATSAPP_API_BASE_URL: str = "https://graph.facebook.com/v21.0"
@@ -285,6 +289,9 @@ class Settings(BaseSettings):
 
         if _is_placeholder(self.METRICS_TOKEN.get_secret_value()):
             raise ValueError("METRICS_TOKEN must be configured in staging/production")
+
+        if _is_placeholder(self.TURNSTILE_SECRET.get_secret_value()):
+            raise ValueError("TURNSTILE_SECRET must be configured in staging/production")
 
         # Validate DB & Redis passwords independently (both standalone and URL-embedded)
         password_pairs: tuple[tuple[str, str, str, SecretStr | None], ...] = (

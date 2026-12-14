@@ -101,6 +101,11 @@ class BookingRepository:
                 {"lock_key": key},
             )
 
+    async def set_local_lock_timeout(self, timeout_seconds: float) -> None:
+        """Bound lock-wait duration inside booking transactions (SQLSTATE 55P03)."""
+        ms = max(100, round(timeout_seconds * 1000))
+        await self._session.execute(text(f"SET LOCAL lock_timeout = '{ms}ms'"))
+
     async def delete_expired_idempotency_key(
         self,
         *,

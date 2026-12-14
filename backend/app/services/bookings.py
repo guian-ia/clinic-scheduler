@@ -10,6 +10,7 @@ import structlog
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config.settings import get_settings
 from app.core.appointments import (
     SLOT_RELEASING_STATUSES,
     AppointmentSource,
@@ -27,6 +28,7 @@ from app.core.clock import Clock
 from app.core.errors import (
     DEADLOCK_DETECTED,
     EXCLUSION_VIOLATION,
+    LOCK_NOT_AVAILABLE,
     SERIALIZATION_FAILURE,
     AppError,
     AuthorizationError,
@@ -144,6 +146,16 @@ def _handle_booking_db_conflict(
         raise SlotUnavailableError(
             "Horário indisponível devido a solicitação simultânea. Tente novamente."
         ) from exc
+    if sqlstate == LOCK_NOT_AVAILABLE:
+        BOOKING_CONFLICTS_TOTAL.labels(reason="lock_timeout").inc()
+        logger.warning(
+            "booking_db_lock_timeout",
+            clinic_id=str(clinic_id),
+            sqlstate=sqlstate,
+        )
+        raise SlotUnavailableError(
+            "Agenda temporariamente ocupada. Tente novamente em instantes."
+        ) from exc
 
 
 class BookingService:
@@ -254,12 +266,21 @@ class BookingService:
             if insurance is None:
                 raise NotFoundError("Convênio não encontrado.")
 
-        await self._repo.acquire_advisory_locks(
-            compute_booking_lock_keys(
-                professional_id=payload.professional_id,
-                room_ids=[payload.room_id],
+        try:
+            await self._repo.set_local_lock_timeout(get_settings().BOOKING_LOCK_TIMEOUT_SECONDS)
+            await self._repo.acquire_advisory_locks(
+                compute_booking_lock_keys(
+                    professional_id=payload.professional_id,
+                    room_ids=[payload.room_id],
+                )
             )
-        )
+        except DBAPIError as exc:
+            _handle_booking_db_conflict(
+                exc=exc,
+                clinic_id=clinic_id,
+                event_name="appointment_lock_conflict",
+            )
+            raise
 
         ends_at, occupied_until = await self._validate_slot_for_professional(
             clinic_id=clinic_id,
@@ -349,6 +370,21 @@ class BookingService:
             )
 
         now = self._clock.now()
+        try:
+            await self._repo.set_local_lock_timeout(get_settings().BOOKING_LOCK_TIMEOUT_SECONDS)
+            await self._repo.acquire_advisory_locks(
+                compute_booking_lock_keys(
+                    professional_id=professional_id,
+                    room_ids=[],
+                )
+            )
+        except DBAPIError as exc:
+            _handle_booking_db_conflict(
+                exc=exc,
+                clinic_id=clinic_id,
+                event_name="appointment_portal_lock_conflict",
+            )
+            raise
 
         ends_at, occupied_until = await self._validate_slot_for_professional(
             clinic_id=clinic_id,
@@ -754,16 +790,31 @@ class BookingService:
         if appt_ref is None:
             raise NotFoundError("Agendamento não encontrado.")
 
-        await self._repo.acquire_advisory_locks(
-            compute_booking_lock_keys(
-                professional_id=appt_ref.professional_id,
-                room_ids=[appt_ref.room_id, payload.room_id],
+        try:
+            await self._repo.set_local_lock_timeout(get_settings().BOOKING_LOCK_TIMEOUT_SECONDS)
+            await self._repo.acquire_advisory_locks(
+                compute_booking_lock_keys(
+                    professional_id=appt_ref.professional_id,
+                    room_ids=[appt_ref.room_id, payload.room_id],
+                )
             )
-        )
-
-        appt = await self._repo.get_appointment_for_update(clinic_id, appointment_id)
+            appt = await self._repo.get_appointment_for_update(clinic_id, appointment_id)
+        except DBAPIError as exc:
+            _handle_booking_db_conflict(
+                exc=exc,
+                clinic_id=clinic_id,
+                event_name="appointment_reschedule_lock_conflict",
+            )
+            raise
         if appt is None:
             raise NotFoundError("Agendamento não encontrado.")
+        if (
+            appt.professional_id != appt_ref.professional_id
+            or appt.room_id != appt_ref.room_id
+        ):
+            raise SlotUnavailableError(
+                "Agendamento alterado simultaneamente. Tente novamente."
+            )
 
         ensure_reschedulable_status(appt.status)
 
