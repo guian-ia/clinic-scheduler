@@ -268,3 +268,16 @@ Este arquivo registra a execução fase a fase de acordo com `docs/SPEC.md` §14
   - Mapeamento defensivo de `40P01` (`DEADLOCK_DETECTED`) e `40001` (`SERIALIZATION_FAILURE`) em `app/core/errors.py` e `_handle_booking_db_conflict` para `409 slot_unavailable` com rollback do `SAVEPOINT`.
   - Contadores Prometheus sem PII (`app/core/metrics.py`): `booking_conflicts_total{reason}` e `booking_deadlocks_total`.
   - Testes TDD unitários (`tests/unit/test_booking_concurrency_and_deadlock.py`) e matriz de concorrência `N = 20` (`tests/integration/test_booking_concurrency_matrix_integration.py`).
+
+---
+
+## Fase 3 — Endurecimento do Bloco 3D.2 e Adendo de Concorrência (`ADR-034`)
+
+- **Status:** Concluído na branch `phase-3d/public-portal`.
+- **Entregáveis:**
+  - Teto global de OTP por clínica (`OTP_CLINIC_HOURLY_LIMIT=50`, `OTP_CLINIC_DAILY_LIMIT=200`) com métrica `otp_budget_exceeded_total{clinic}`, bloqueio padrão de WhatsApp OTP para clínicas `trial` (`WHATSAPP_ALLOW_TRIAL_OTP=false`) e política *fail-open* apenas para leitura pública (`GET /public/clinics/{slug}*`) mantendo OTP/criação/login *fail-closed* (`503`).
+  - `FakeNotificationAdapter` restrito a `ENV in ("development", "test")` gravando na lista Redis `dev:messages:{clinic_id}` (TTL 300 s, nunca em logs/HTTP) + CLI `python -m scripts.dev_last_message --clinic <slug> --phone <E164>`.
+  - `Settings` exigindo `TURNSTILE_SECRET` e `OTP_HMAC_SECRET` (distinto de `JWT_SECRET`) em `staging`/`production`.
+  - Proteção de paciente existente (não sobrescreve nome/e-mail no portal), recusa uniforme `404` de profissionais inativos ou `public_bookable=False` em `/availability`, e testes de `TRUSTED_PROXIES` / `X-Forwarded-For`.
+  - Adendo de concorrência: `SET LOCAL lock_timeout` (`BOOKING_LOCK_TIMEOUT_SECONDS=3.0`, SQLSTATE `55P03 -> 409` + `booking_conflicts_total{reason="lock_timeout"}`) e reverificação de `professional_id`/`room_id` após `FOR UPDATE` em `reschedule_appointment`.
+  - Atualizações em `.env.example`, `docs/DECISIONS.md` (`ADR-031`, `ADR-033`, `ADR-034`) e `docs/DEPLOY.md`.
