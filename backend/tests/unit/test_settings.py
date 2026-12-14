@@ -28,6 +28,7 @@ _ENV_VARS_TO_CLEAR = (
     "DATA_ENCRYPTION_KEYS",
     "CORS_ORIGINS",
     "METRICS_TOKEN",
+    "TURNSTILE_SECRET",
 )
 
 
@@ -53,6 +54,7 @@ def _valid_prod_env() -> dict[str, str]:
         "DATA_ENCRYPTION_ACTIVE_KEY_ID": "v1",
         "CORS_ORIGINS": "https://app.clinicaexemplo.com.br",
         "METRICS_TOKEN": "metrics-prod-token-strong-value-1234",
+        "TURNSTILE_SECRET": "turnstile-prod-secret-strong-1234",
     }
 
 

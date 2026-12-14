@@ -210,7 +210,14 @@ async def test_public_otp_anti_enumeration_rate_limit_and_delivery_failure_clean
 
         # Delivery failure removes OTP from Redis and returns 503
         class _FailingNotif(FakeNotificationAdapter):
-            async def send_otp(self, *, clinic_name: str, phone_e164: str, code: str) -> None:
+            async def send_otp(
+                self,
+                *,
+                clinic_name: str,
+                phone_e164: str,
+                code: str,
+                clinic_id: uuid.UUID | None = None,
+            ) -> None:
                 raise ServiceUnavailableError("WhatsApp down")
 
         app.dependency_overrides[get_notification_port] = lambda: _FailingNotif()

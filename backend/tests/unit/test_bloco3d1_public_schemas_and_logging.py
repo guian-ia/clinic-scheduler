@@ -189,19 +189,15 @@ async def test_public_rate_limiter_rejects_with_429_when_exceeded() -> None:
 
 
 @pytest.mark.asyncio
-async def test_public_rate_limiter_fails_closed_503_when_redis_unavailable() -> None:
+async def test_public_read_rate_limiter_fails_open_when_redis_unavailable() -> None:
     from redis.exceptions import ConnectionError as RedisConnectionError
 
     from app.api.v1.public import _enforce_public_read_rate_limit
-    from app.core.errors import ServiceUnavailableError
 
     fake_redis = AsyncMock()
     fake_redis.eval = AsyncMock(side_effect=RedisConnectionError("Redis offline"))
 
-    with pytest.raises(ServiceUnavailableError) as exc_info:
-        await _enforce_public_read_rate_limit(
-            client_ip="127.0.0.1",
-            redis_client=fake_redis,
-        )
-    assert exc_info.value.status_code == 503
-    assert exc_info.value.error_code == "service_unavailable"
+    await _enforce_public_read_rate_limit(
+        client_ip="127.0.0.1",
+        redis_client=fake_redis,
+    )
