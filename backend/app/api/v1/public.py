@@ -6,6 +6,7 @@ from datetime import date
 from typing import Annotated
 
 import redis.asyncio as aioredis
+import structlog
 from fastapi import APIRouter, Depends, Query, Request, status
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_client_ip, get_redis_client
 from app.config.settings import Settings, get_settings
 from app.core.clock import Clock, get_booking_clock, get_clock
-from app.core.errors import AppError, ProblemDetail
+from app.core.errors import AppError, ProblemDetail, ServiceUnavailableError
 from app.database.session import tenant_sessionmaker
 from app.integrations.notifications import FakeNotificationAdapter, NotificationPort
 from app.integrations.turnstile import (
@@ -37,6 +38,7 @@ from app.services.availability import AvailabilityCache
 from app.services.public_portal import PublicPortalService
 
 router = APIRouter(prefix="/public", tags=["Portal Público"])
+logger = structlog.get_logger(__name__)
 
 _PUBLIC_READ_RATE_LIMIT_MAX = 60
 _PUBLIC_READ_RATE_LIMIT_WINDOW_SECONDS = 60
@@ -53,11 +55,15 @@ async def _enforce_public_read_rate_limit(
     redis_client: Annotated[aioredis.Redis, Depends(get_redis_client)],
 ) -> None:
     limiter = SlidingWindowRateLimiter(redis_client)
-    await limiter.enforce(
-        key=f"rl:public:read:{client_ip}",
-        max_requests=_PUBLIC_READ_RATE_LIMIT_MAX,
-        window_seconds=_PUBLIC_READ_RATE_LIMIT_WINDOW_SECONDS,
-    )
+    try:
+        await limiter.enforce(
+            key=f"rl:public:read:{client_ip}",
+            max_requests=_PUBLIC_READ_RATE_LIMIT_MAX,
+            window_seconds=_PUBLIC_READ_RATE_LIMIT_WINDOW_SECONDS,
+        )
+    except ServiceUnavailableError:
+        logger.warning("public_read_rate_limit_fail_open_redis_unavailable")
+        return
 
 
 def _redis_from_request(request: Request) -> aioredis.Redis | None:
@@ -82,9 +88,10 @@ def get_turnstile_verifier(
 
 def get_notification_port(
     settings: Annotated[Settings, Depends(get_settings)],
+    redis_client: Annotated[aioredis.Redis, Depends(get_redis_client)],
 ) -> NotificationPort:
     if settings.ENV in ("development", "test"):
-        return FakeNotificationAdapter()
+        return FakeNotificationAdapter(env=settings.ENV, redis_client=redis_client)
     return WhatsAppOtpAdapter(
         phone_number_id=settings.WHATSAPP_PHONE_NUMBER_ID,
         access_token=settings.WHATSAPP_ACCESS_TOKEN.get_secret_value(),

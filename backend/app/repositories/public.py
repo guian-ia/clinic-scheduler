@@ -74,6 +74,19 @@ class PublicRepository:
             {"cid": str(clinic_id)},
         )
 
+    async def get_public_professional(
+        self,
+        clinic_id: uuid.UUID,
+        professional_id: uuid.UUID,
+    ) -> Professional | None:
+        stmt = select(Professional).where(
+            Professional.clinic_id == clinic_id,
+            Professional.id == professional_id,
+            Professional.active.is_(True),
+            Professional.public_bookable.is_(True),
+        )
+        return (await self._session.execute(stmt)).scalar_one_or_none()
+
     async def list_public_professionals(self, clinic_id: uuid.UUID) -> list[Professional]:
         stmt = (
             select(Professional)
@@ -151,8 +164,6 @@ class PublicRepository:
         )
         existing = (await self._session.execute(stmt)).scalar_one_or_none()
         if existing is not None:
-            if existing.email is None and email is not None:
-                existing.email = email
             return existing
 
         patient = Patient(

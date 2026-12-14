@@ -10,10 +10,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config.settings import Settings
 from app.core.appointments import local_wall_time_to_utc, utc_to_clinic_local
 from app.core.clock import Clock
-from app.core.errors import AppError, AuthorizationError, NotFoundError, PlanLimitError
+from app.core.errors import (
+    AppError,
+    AuthorizationError,
+    NotFoundError,
+    PlanLimitError,
+    RateLimitError,
+    ServiceUnavailableError,
+)
+from app.core.metrics import OTP_BUDGET_EXCEEDED_TOTAL
 from app.core.security import generate_refresh_token, hash_refresh_token
 from app.integrations.notifications import NotificationPort
 from app.integrations.turnstile import TurnstileVerifier
+from app.integrations.whatsapp import WhatsAppOtpAdapter
 from app.middlewares.rate_limit import SlidingWindowRateLimiter
 from app.models import PatientConsent
 from app.repositories.public import PublicRepository, ResolvedPublicClinic
@@ -131,6 +140,9 @@ class PublicPortalService:
         query: AvailabilityQueryParams,
     ) -> AvailabilityResponse:
         clinic = await self._resolve_allowed_clinic(slug)
+        public_prof = await self._repo.get_public_professional(clinic.id, query.professional_id)
+        if public_prof is None:
+            raise NotFoundError("Profissional não encontrado.")
         return await AvailabilityService(
             session=self._session,
             clock=self._clock,
@@ -157,6 +169,15 @@ class PublicPortalService:
 
         clinic = await self._resolve_allowed_clinic(slug)
 
+        if (
+            clinic.status == "trial"
+            and not settings.WHATSAPP_ALLOW_TRIAL_OTP
+            and isinstance(notifications, WhatsAppOtpAdapter)
+        ):
+            raise ServiceUnavailableError(
+                "Envio de código via WhatsApp indisponível para clínicas em período de teste."
+            )
+
         if not await turnstile.verify(token=payload.turnstile_token, remote_ip=client_ip):
             raise AuthorizationError("Falha na verificação antifraude (captcha).")
 
@@ -173,6 +194,23 @@ class PublicPortalService:
             max_requests=_OTP_PHONE_RATE_LIMIT_MAX,
             window_seconds=_OTP_PHONE_RATE_LIMIT_WINDOW_SECONDS,
         )
+        try:
+            await limiter.enforce(
+                key=f"rl:public:otp:clinic:1h:{clinic.id}",
+                max_requests=settings.OTP_CLINIC_HOURLY_LIMIT,
+                window_seconds=3600,
+            )
+            await limiter.enforce(
+                key=f"rl:public:otp:clinic:24h:{clinic.id}",
+                max_requests=settings.OTP_CLINIC_DAILY_LIMIT,
+                window_seconds=86400,
+            )
+        except RateLimitError as exc:
+            OTP_BUDGET_EXCEEDED_TOTAL.labels(clinic=str(clinic.id)).inc()
+            raise RateLimitError(
+                "Limite de solicitações de código atingido. Tente novamente mais tarde.",
+                headers=exc.headers,
+            ) from exc
 
         otp_service = OtpService(redis_client=self._redis, hmac_secret=hmac_secret)
         code, _ = await otp_service.issue_otp(clinic_id=clinic.id, phone_e164=payload.phone_e164)
@@ -181,6 +219,7 @@ class PublicPortalService:
                 clinic_name=clinic.name,
                 phone_e164=payload.phone_e164,
                 code=code,
+                clinic_id=clinic.id,
             )
         except Exception:
             await otp_service.delete_otp(clinic_id=clinic.id, phone_e164=payload.phone_e164)

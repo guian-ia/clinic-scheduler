@@ -32,7 +32,14 @@ class WhatsAppOtpAdapter:
         self._base_url = base_url.rstrip("/")
         self._transport = transport
 
-    async def send_otp(self, *, clinic_name: str, phone_e164: str, code: str) -> None:
+    async def send_otp(
+        self,
+        *,
+        clinic_name: str,
+        phone_e164: str,
+        code: str,
+        clinic_id: uuid.UUID | None = None,
+    ) -> None:
         if not self._phone_number_id or not self._access_token or not self._template_name:
             logger.error("whatsapp_otp_not_configured_fail_closed")
             raise ServiceUnavailableError(
